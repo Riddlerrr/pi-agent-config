@@ -1,4 +1,6 @@
 {
+  "collapseChangelog": true,
+  "quietStartup": true,
   "lastChangelogVersion": "1.8.0",
   "defaultProvider": "openai-codex",
   "defaultModel": "openai-codex/gpt-6.2-astra",
@@ -29,6 +31,5 @@
   },
   "extensionChangelogVersions": {
     "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0",
-    "{\"source\":\"npm:pi-web-access\",\"scope\":\"user\"}": "0.48.0"
   }
 }
