@@ -1,7 +1,7 @@
 {
   "collapseChangelog": true,
   "quietStartup": true,
-  "lastChangelogVersion": "1.8.0",
+  "lastChangelogVersion": "1.10.0",
   "defaultProvider": "openai-codex",
   "defaultModel": "openai-codex/gpt-6.2-astra",
   "defaultThinkingLevel": "high",
@@ -9,16 +9,16 @@
     "+codemode"
   ],
   "enabledModels": [
-    "openai-codex/gpt-6.2-astra",
+    "openai-codex/gpt-6.3-astra",
     "openai-codex/smart",
-    "antigravity-acp/gemini-4-carbon"
+    "antigravity-acp/gemini-4-carbon",
+    "openrouter/thinkingmachines/inkling-2-small"
   ],
   "hideThinkingBlock": true,
   "theme": "dark",
   "packages": [
     "git:github.com/DietrichGebert/ponytail",
     "npm:pi-subagents",
-    "npm:pi-web-access",
     "git:github.com/majorgilles/pi-grill-me",
     "npm:pi-antigravity-acp-provider"
   ],
@@ -30,6 +30,6 @@
     "openai-codex/gpt-6.2-astra": "high"
   },
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0",
+    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0"
   }
 }
