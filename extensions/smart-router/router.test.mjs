@@ -30,13 +30,13 @@ register({ registerVirtualModel: m => route = m.route, registerCommand: (_, c) =
 const ctx = { modelRegistry: { find: (provider, id) => ({ provider, id }) }, ui: { notify: msg => notice = msg } };
 const messages = [{ role: "user", content: [{ type: "text", text: "Translate this" }] }];
 const result = await route({ reason: "user", messages }, ctx);
-assert.equal(result.model.id, "gpt-6.2-astra");
+assert.equal(result.model.id, "gpt-6.3-astra");
 await preview("x".repeat(5000), ctx);
 assert.match(notice, /^hs-decide-1-flash: deep/);
 await preview("fast: diagnose a timeout", ctx);
 assert.match(notice, /gpt-6-luna · low$/);
 await preview("deep: translate this", ctx);
-assert.match(notice, /gpt-6.2-astra · high$/);
+assert.match(notice, /gpt-6\.3-astra · high$/);
 for (const [reason, key] of [["retry", "failed"], ["continuation", "previous"]]) {
   assert.deepEqual(await route({ reason, [key]: result, messages }, ctx), result);
 }
@@ -49,7 +49,7 @@ for (reply of [null, "unauthorized", "invalid JSON", '{"answers":{"lane":{"choic
 reply = null;
 for (const prompt of ["Plan a feature for bulk export", "Plan a bugfix for empty exports", "Analyze bulk export requirements before we implement it"]) {
   await preview(prompt, ctx);
-  assert.match(notice, /^local fallback: .* → gpt-6.2-astra · high$/);
+  assert.match(notice, /^local fallback: .* → gpt-6\.3-astra · high$/);
 }
 await preview("Fix the empty export bug", ctx);
 assert.match(notice, /gpt-6.2-sol · xhigh$/);

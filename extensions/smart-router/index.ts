@@ -10,7 +10,7 @@ const criteriaPath = join(dirname(fileURLToPath(import.meta.url)), "hindsight-cr
 const lanes = {
   fast: { id: "gpt-6-luna", thinkingLevel: "low" },
   normal: { id: "gpt-6.2-sol", thinkingLevel: "xhigh" },
-  deep: { id: "gpt-6.2-astra", thinkingLevel: "high" },
+  deep: { id: "gpt-6.3-astra", thinkingLevel: "high" },
 } as const;
 
 // Local fallback when the homelab classifier can't decide.
