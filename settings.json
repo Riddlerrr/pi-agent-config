@@ -3,7 +3,7 @@
   "quietStartup": true,
   "lastChangelogVersion": "1.10.0",
   "defaultProvider": "openai-codex",
-  "defaultModel": "openai-codex/gpt-6.2-astra",
+  "defaultModel": "openai-codex/gpt-6.3-astra",
   "defaultThinkingLevel": "high",
   "defaultTools": [
     "+codemode"
@@ -20,7 +20,8 @@
     "git:github.com/DietrichGebert/ponytail",
     "npm:pi-subagents",
     "git:github.com/majorgilles/pi-grill-me",
-    "npm:pi-antigravity-acp-provider"
+    "npm:pi-antigravity-acp-provider",
+    "git:github.com/blader/humanizer"
   ],
   "subagents": {
     "disableBuiltins": true

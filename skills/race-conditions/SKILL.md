@@ -1,35 +1,18 @@
 ---
 name: race-conditions
-description: Assess race conditions during programming, code review, and bug investigation. Use whenever a possible concurrency issue, lost update, duplicate operation, or race-condition bug report appears. Estimate real-world likelihood and impact before deciding to fix or defer; require the user to choose a fix for reported incidents.
+description: Use during implementation, code review, or investigation whenever concurrent operations, lost updates, duplicate effects, or a reported race are possible. Supplement the current workflow with concurrency-specific checks.
 ---
 
-# Race conditions
+## Establish the race
 
-Do not fix every theoretically possible race. Decide using realistic likelihood, consequences, and recovery cost—not the mere existence of concurrent code.
+- Trace both operations through their callers. Check transaction boundaries, isolation, locks, constraints, and idempotency protections before concluding that they can conflict.
+- Show a concrete interleaving: who does what, in which order, where the operations overlap, and which invariant breaks. Label a plausible sequence as a hypothesis unless code, reproduction, or logs establish it. An incident report is evidence of a symptom, not proof of its cause.
+- Estimate overlap likelihood from actual traffic patterns, competing writers, and the timing window. Say when it's unknown. Assess consequences separately: stale display, temporary error, lost data, persistent inconsistency, or duplicate irreversible effects. Verify whether retrying is safe and sufficient.
 
-## Assess before deciding
+## Decide whether to intervene
 
-1. Read the affected flow and its callers and check whether existing protections already prevent the race.
-2. Describe a concrete interleaving in this project: who performs operation A, who performs B, what overlaps, and what incorrect result follows. Distinguish a demonstrated race from a hypothesis.
-3. Estimate likelihood as low, medium, high, or unknown, with reasons. Do not invent numerical probabilities or treat missing evidence as proof of rarity.
-4. Assess impact separately: persistent database inconsistency, lost data, duplicate irreversible effects, financial/security harm, or merely a temporary error/stale display. Verify whether retrying is actually safe and sufficient; a retry cannot undo corruption or duplicated side effects.
+- A credible risk of serious data loss, corruption, financial harm, or security failure requires a fix even if rare. In review, report it without editing.
+- Usually defer rare, recoverable failures or low-impact overwrites, such as two admins changing a cosmetic label. Judge the data at risk, not the user's role. State what would warrant reconsideration. Don't block a review on a deferred hypothesis.
+- Avoid speculative locks or retries. For a proposed fix, explain which interleaving it prevents and any remaining risk, contention, retry behavior, migration, or user-visible cost. If the trade-off is unclear, ask before changing concurrency behavior.
 
-## Fix, defer, or ask
-
-- **Must fix:** a credible race can critically compromise database consistency, cause serious data loss, or cause comparably serious harm. Low likelihood does not excuse critical consequences. In review, flag it as requiring a fix; do not silently edit code when only a review was requested.
-- **Usually defer:** low-impact failures that users can safely recover from by clicking again. Prefer waiting for real production cases over adding speculative concurrency machinery.
-- **Defer rare, noncritical admin races:** if an infrequently edited admin field could be updated simultaneously but has no critical consistency implications, leave it alone even when the race is real. For example, two admins changing a cosmetic label once every few months usually does not justify locking infrastructure. A rare lost update to a noncritical description or label (the second admin's save overwrites the first) is not critical database inconsistency and should normally be deferred. Judge lost updates by the business impact of the affected data, not simply because a change was overwritten. Admin-only access is not an exemption for critical data.
-- Try to understand how complex the fix could be. Small, easy to implement fixes could be applied even for low-likelihood cases.
-- **Ask when uncertain:** if likelihood, consequences, or the trade-off is unclear, ask the user to decide before implementing a race-specific change. Give a concrete project-specific sequence, the resulting user/data impact, your likelihood estimate and assumptions, and a recommendation: fix now or defer. Ask only for missing facts that would change that decision.
-
-When deferring, briefly state why and what would trigger reconsideration, such as a production incident or increased concurrent use. Do not present a deferred theoretical race as a blocking review finding. Do not add locks, retries, dependencies, monitoring infrastructure, or unrelated refactors just to cover hypothetical cases.
-
-## When the user brings a reported race-condition bug
-
-A bug-tracker report is evidence of a real incident; do not dismiss it merely because the workflow seems rare.
-
-Before implementing:
-
-1. Investigate the report and code. Explain a realistic example of how the incident could have happened in this project, with the operations in order. Label it as a plausible explanation unless logs, reproduction, or code establish the cause.
-2. Suggest the smallest effective fix, or multiple meaningful alternatives when available. For each, explain how it prevents the race, relevant limitations, and costs such as contention, retry behavior, migration, or changed user experience. Recommend one; do not manufacture alternatives.
-3. **Stop and ask the user to choose or explicitly approve the fix.** Even if only one fix makes sense, obtain approval. A request to “fix this bug” alone is not selection of an approach. Critical severity does not bypass this gate. If the user already explicitly chose an approach, do not ask redundantly unless investigation changes it.
+For an existing finding or reported incident, also follow `review-finding`. **Wait for the user to choose or explicitly approve the approach before implementing**, even for critical incidents or a single viable fix. “Fix this bug” alone doesn't select an approach. Don't ask again if the user already chose it and the plan hasn't changed.
