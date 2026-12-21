@@ -19,7 +19,6 @@
   "packages": [
     "git:github.com/DietrichGebert/ponytail",
     "npm:pi-subagents",
-    "git:github.com/majorgilles/pi-grill-me",
     "npm:pi-antigravity-acp-provider",
     "git:github.com/blader/humanizer"
   ],
@@ -28,9 +27,9 @@
   },
   "modelThinkingLevels": {
     "openai-codex/gpt-6.2-sol": "xhigh",
-    "openai-codex/gpt-6.2-astra": "high"
+    "openai-codex/gpt-6.3-astra": "high"
   },
   "extensionChangelogVersions": {
-    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.90.0"
+    "{\"source\":\"npm:pi-subagents\",\"scope\":\"user\"}": "0.91.0"
   }
 }
