@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
 import register from "./index.ts";
 
-const note = { seq: 1, text: "Use green", source: { document_id: "release", quote: "Green first" } };
+const note = { seq: 1, number: 51, text: "Use green", source: { document_id: "release", quote: "Green first" } };
 const reply = (thoughts = [], checking = false) => Response.json({ thoughts, checking });
 
 function pilot(t, respond = () => reply(), overrides = {}) {
@@ -117,6 +117,25 @@ test("polls in background, delivers a cited advisory once and only then acknowle
   await tick();
   assert.equal(requests[2].body.acked_thought, 1);
   assert.equal(context(), undefined);
+});
+
+test("preserves bank numbers, downgrades document-only advice and counts filtered notes once", async t => {
+  const { say, requests, context, hooks, ctx, notices } = pilot(t, () => reply([
+    { ...note, source: { document_id: "policy", mentioned_at: "2026-10-01T10:00:00Z", quote: "" } },
+    { ...note, seq: 2, number: 52, source: null },
+    { ...note, seq: 3, number: 53, text: "token=DO_NOT_SEND" },
+  ]));
+  say("user", "Check");
+  await tick();
+  const advice = context().messages.at(-1).content;
+  assert.match(advice, /lower confidence/);
+  assert.deepEqual(JSON.parse(advice.split("\n").at(-1)), [
+    { number: 51, document: "policy", advice: "Use green", mentioned_at: "2026-10-01" },
+  ]);
+  await tick();
+  assert.equal(requests[1].body.acked_thought, 1);
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /3 received, 1 delivered, 2 filtered/);
 });
 
 test("slow writes are ordered, retry with the same ID, and an outage doesn't block Pi", async t => {
