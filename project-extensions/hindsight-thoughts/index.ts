@@ -133,7 +133,32 @@ function session(api: string, id: string) {
 export default function (pi: ExtensionAPI) {
   let live: ReturnType<typeof session> | undefined;
   let paused = false;
+  const inputs: { raw: string; expanded?: string }[] = [];
+  pi.on("input", event => {
+    if (!live) return;
+    if (inputs.length >= 64) inputs.shift();
+    inputs.push({ raw: event.text.trim() });
+  });
+  pi.on("before_agent_start", event => {
+    const input = inputs.at(-1);
+    if (event.messageType !== "user" || !input?.raw.startsWith("/")) return;
+    const name = input.raw.slice(1).split(/\s/, 1)[0];
+    if (pi.getCommands().some(c => c.source === "prompt" && c.name === name)) {
+      input.expanded = event.prompt.trim();
+    }
+  });
+  pi.on("agent_end", () => { inputs.length = 0; });
+
+  function original(text: string) {
+    // Match delivered inputs, not FIFO: steering may overtake a queued follow-up or be cancelled.
+    const skill = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/.exec(text);
+    const command = skill ? `/skill:${skill[1]} ${skill[2] ?? ""}`.trim() : text;
+    const index = inputs.findIndex(i => i.raw === command || i.expanded === text);
+    // No reliable pairing for ambiguous transformations (including queued template expansions).
+    return index < 0 ? "" : inputs.splice(index, 1)[0].raw;
+  }
   function start(ctx: ExtensionContext, branch = false) {
+    inputs.length = 0;
     void live?.close();
     live = undefined;
     const api = !paused && endpoint(ctx);
@@ -148,6 +173,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", (_, ctx) => { paused = false; start(ctx); });
   pi.on("session_tree", (_, ctx) => start(ctx, true));
   pi.on("session_shutdown", async () => {
+    inputs.length = 0;
     const old = live;
     live = undefined;
     await old?.close(true);
@@ -157,7 +183,8 @@ export default function (pi: ExtensionAPI) {
     if (message.role === "assistant" && ["aborted", "error"].includes(message.stopReason)) return;
     const text = typeof message.content === "string" ? message.content :
       message.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
-    live.append(message.role, text.trim(), message.timestamp, message.role === "assistant" && message.stopReason !== "toolUse");
+    const content = message.role === "user" ? original(text.trim()) : text.trim();
+    live.append(message.role, content, message.timestamp, message.role === "assistant" && message.stopReason !== "toolUse");
   });
   pi.on("context", (event, ctx) => {
     const content = live?.take();

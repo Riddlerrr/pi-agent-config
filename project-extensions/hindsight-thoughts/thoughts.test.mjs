@@ -24,6 +24,7 @@ function pilot(t, respond = () => reply(), overrides = {}) {
     return respond(requests.length);
   });
   register({
+    getCommands: () => [{ source: "prompt", name: "review" }],
     on: (name, handler) => { hooks[name] = handler; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
     registerCommand: (name, command) => { hooks[name] = command.handler; },
@@ -34,7 +35,13 @@ function pilot(t, respond = () => reply(), overrides = {}) {
   };
   hooks.session_start({}, ctx);
   t.after(() => hooks.session_shutdown());
-  const say = (role, content, stopReason = "stop") => hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
+  const say = (role, content, stopReason = "stop") => {
+    if (role === "user") {
+      const text = typeof content === "string" ? content : content.find(b => b.type === "text")?.text ?? "";
+      hooks.input({ text }, ctx);
+    }
+    return hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
+  };
   const context = () => hooks.context({ messages: [{ role: "user", content: "Next" }] }, ctx);
   return { requests, hooks, say, context, ctx, notices };
 }
@@ -71,6 +78,26 @@ test("only new conversational text, never tools, credentials, injected notes or 
   say("user", "ephemeral");
   await tick();
   assert.equal(requests.length, 2);
+});
+
+test("pairs original commands with delivered prompts, not cancelled or reordered queue entries", async t => {
+  const { hooks, ctx, requests, say } = pilot(t);
+  const input = text => hooks.input({ text }, ctx);
+  const deliver = content => hooks.message_end({ message: { role: "user", content, timestamp: 123 } }, ctx);
+  input("/review config");
+  hooks.before_agent_start({ messageType: "user", prompt: "TEMPLATE config" }, ctx);
+  deliver("TEMPLATE config");
+  input("/skill:check later");
+  input("cancelled");
+  say("user", "steer");
+  deliver('<skill name="check" location="/private">\nBODY\n</skill>\n\nlater');
+  hooks.agent_end();
+  deliver("cancelled");
+  say("assistant", "Ignored reply");
+  input("/review skipped");
+  deliver("UNMATCHED EXPANSION");
+  await tick();
+  assert.deepEqual(requests.map(r => r.body.messages[0].content), ["/review config", "steer", "/skill:check later"]);
 });
 
 test("polls in background, delivers a cited advisory once and only then acknowledges it", async t => {
