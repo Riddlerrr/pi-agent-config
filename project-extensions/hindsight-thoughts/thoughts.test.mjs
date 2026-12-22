@@ -71,6 +71,7 @@ test("only new conversational text, never tools, credentials, injected notes or 
   assert.equal(requests[0].redirect, "error");
   assert.equal(requests[0].body.session.thoughts, true);
   assert.match(requests[0].body.state.thought_query, /decisions.*rollback.*current evidence/);
+  assert.match(requests[0].body.state.thought_query, /only to the final answer after retrieval.*always return a nonempty query/);
   assert.equal(requests[1].body.state, undefined);
   assert.equal(requests[1].body.turn_end, true);
   assert(!JSON.stringify(requests).includes("DO_NOT_SEND"));

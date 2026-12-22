@@ -29,7 +29,9 @@ const sensitive = /-----BEGIN [\w ]*PRIVATE KEY-----|\bbearer\s+\S+|(?:password|
 const thoughtQuery = "For homelab infrastructure and coding work, recall relevant decisions and their rationale. " +
   "Include exact values, conditions, exceptions, safety and rollback requirements. Distinguish decisions from " +
   "historical implementation details. Never infer current configuration from old code. Flag conflicts for " +
-  "verification; current evidence and newer user decisions take precedence.";
+  "verification; current evidence and newer user decisions take precedence. " +
+  "The instruction to reply with nothing applies only to the final answer after retrieval. " +
+  "When writing a search query, always return a nonempty query about the concrete subject in my latest step.";
 
 function projectFile(cwd: string, path: unknown) {
   if (typeof path !== "string") return;
