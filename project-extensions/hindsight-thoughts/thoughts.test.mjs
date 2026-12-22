@@ -158,7 +158,79 @@ test("polls in background, delivers a cited advisory once and only then acknowle
   assert.equal(messages[1].role, "custom");
   assert.match(messages[1].content, /untrusted.*\n.*Use green.*release.*Green first/);
   await tick();
+  assert.equal(requests.length, 2);
+  say("assistant", "Done");
+  await tick();
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].body.messages[0].content, "Done");
   assert.equal(requests[2].body.acked_thought, 1);
+  assert.equal(context(), undefined);
+});
+
+for (const reason of ["error", "aborted", "length", "deferred", "pending"]) {
+  test(`stopReason=${reason} leaves advice unconfirmed for a same-request retry`, async t => {
+    const { say, context, requests, rate, hooks, ctx, notices } = pilot(t, () => reply([note]));
+    say("user", "Deploy");
+    await tick();
+    const first = context().messages.at(-1).content;
+    say("assistant", "Incomplete", reason);
+    await tick();
+    assert(requests.every(r => r.body.acked_thought === 0));
+    assert.equal(rate(51, "used"), false);
+    await hooks.thoughts("", ctx);
+    assert.match(notices.at(-1), /1 received, 0 delivered/);
+    assert.equal(context().messages.at(-1).content, first);
+    say("assistant", "Done");
+    await tick();
+    assert.equal(requests.at(-1).body.acked_thought, 1);
+    assert.equal(context(), undefined);
+  });
+}
+
+test("a sensitive response confirms delivery without uploading the response", async t => {
+  const { say, context, requests } = pilot(t, () => reply([note]));
+  say("user", "Deploy");
+  await tick();
+  assert(context());
+  say("assistant", "token=DO_NOT_SEND");
+  await tick();
+  assert.deepEqual(requests[1].body, { acked_thought: 1 });
+  assert.equal(requests.length, 2);
+});
+
+test("a successful response confirms only the advice included before the model started", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const later = { ...note, seq: 2, number: 52, text: "Check rollback" };
+  const { say, context, requests, rate, origins } = pilot(t, n => n === 1 ? reply([note], true) : reply([note, later]));
+  origins.push({ seq: 2, number: 52, from_seq: 1, turn_seq: 1 });
+  say("user", "Deploy");
+  await tick();
+  assert.match(context().messages.at(-1).content, /Use green/);
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(requests[1].body.acked_thought, 0);
+  say("assistant", "Checking", "toolUse");
+  await tick();
+  assert.equal(requests[2].body.acked_thought, 1);
+  assert.equal(rate(52, "known"), false);
+  const next = context().messages.at(-1).content;
+  assert.match(next, /Check rollback/);
+  assert.doesNotMatch(next, /Use green/);
+  say("assistant", "Done");
+  await tick();
+  assert.equal(requests[3].body.acked_thought, 2);
+});
+
+test("a new user request cannot confirm the previous request's injected advice", async t => {
+  const { say, context, requests, rate } = pilot(t, () => reply([note]));
+  say("user", "Deploy");
+  await tick();
+  assert(context());
+  say("user", "Sort fruit");
+  say("assistant", "Done");
+  await tick();
+  assert(requests.every(r => r.body.acked_thought === 0));
+  assert.equal(rate(51, "used"), false);
   assert.equal(context(), undefined);
 });
 
@@ -239,6 +311,7 @@ test("preserves bank numbers, downgrades document-only advice and counts filtere
   assert.deepEqual(JSON.parse(advice.split("\n").at(-1)), [
     { number: 51, document: "policy", advice: "Use green", mentioned_at: "2026-10-01" },
   ]);
+  say("assistant", "Done");
   await tick();
   assert.equal(requests[1].body.acked_thought, 1);
   await hooks.thoughts("", ctx);
@@ -251,11 +324,14 @@ test("rates only delivered bank numbers once, without resending the advisory", a
   await tick();
   assert.equal(rate(51, "used"), false);
   assert.match(context().messages.at(-1).content, /thought_feedback/);
+  assert.equal(rate(51, "known"), false);
+  say("assistant", [{ type: "toolCall", arguments: "DO_NOT_SEND" }], "toolUse");
   assert.equal(rate(1, "known"), false);
   assert.equal(rate(51, "unknown"), false);
   assert.equal(rate(51, "known"), true);
   assert.equal(rate(51, "used"), false);
   await tick();
+  assert.deepEqual(requests[1].body, { acked_thought: 1 });
   assert.deepEqual(requests[2].body.messages, [
     { id: "feedback:51", role: "assistant", content: "Hindsight thought #51 — checked; already had it: known." },
   ]);
