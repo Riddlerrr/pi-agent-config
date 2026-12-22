@@ -176,7 +176,7 @@ for (const reason of ["error", "aborted", "length", "deferred", "pending"]) {
     say("assistant", "Incomplete", reason);
     await tick();
     assert(requests.every(r => r.body.acked_thought === 0));
-    assert.equal(rate(51, "used"), false);
+    assert.equal(await rate(51, "used"), "unavailable");
     await hooks.thoughts("", ctx);
     assert.match(notices.at(-1), /1 received, 0 delivered/);
     assert.equal(context().messages.at(-1).content, first);
@@ -212,7 +212,7 @@ test("a successful response confirms only the advice included before the model s
   say("assistant", "Checking", "toolUse");
   await tick();
   assert.equal(requests[2].body.acked_thought, 1);
-  assert.equal(rate(52, "known"), false);
+  assert.equal(await rate(52, "known"), "unavailable");
   const next = context().messages.at(-1).content;
   assert.match(next, /Check rollback/);
   assert.doesNotMatch(next, /Use green/);
@@ -230,7 +230,7 @@ test("a new user request cannot confirm the previous request's injected advice",
   say("assistant", "Done");
   await tick();
   assert(requests.every(r => r.body.acked_thought === 0));
-  assert.equal(rate(51, "used"), false);
+  assert.equal(await rate(51, "used"), "unavailable");
   assert.equal(context(), undefined);
 });
 
@@ -318,27 +318,117 @@ test("preserves bank numbers, downgrades document-only advice and counts filtere
   assert.match(notices.at(-1), /3 received, 1 delivered, 2 filtered/);
 });
 
-test("rates only delivered bank numbers once, without resending the advisory", async t => {
-  const { say, requests, rate, context, hooks, ctx, notices } = pilot(t, () => reply([note]));
+test("counts only verified ratings and blocks duplicates while pending and confirmed", async t => {
+  const slow = Promise.withResolvers();
+  const { say, requests, rate, context, hooks, ctx, notices, origins } =
+    pilot(t, n => n === 3 ? slow.promise : reply([note]));
   say("user", "Check");
   await tick();
-  assert.equal(rate(51, "used"), false);
+  assert.equal(await rate(51, "used"), "unavailable");
   assert.match(context().messages.at(-1).content, /thought_feedback/);
-  assert.equal(rate(51, "known"), false);
+  assert.equal(await rate(51, "known"), "unavailable");
   say("assistant", [{ type: "toolCall", arguments: "DO_NOT_SEND" }], "toolUse");
-  assert.equal(rate(1, "known"), false);
-  assert.equal(rate(51, "unknown"), false);
-  assert.equal(rate(51, "known"), true);
-  assert.equal(rate(51, "used"), false);
-  await tick();
+  assert.equal(await rate(1, "known"), "unavailable");
+  assert.equal(await rate(51, "unknown"), "unavailable");
+  const first = rate(51, "known");
+  assert.equal(await rate(51, "known"), "pending");
+  assert.equal(await rate(51, "used"), "conflict");
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /0 known.*1 pending, 0 failed/);
+  origins[0].feedback = { verdict: "known" };
+  slow.resolve(reply());
+  assert.equal(await first, "confirmed");
+  assert.equal(await rate(51, "known"), "confirmed");
+  assert.equal(await rate(51, "used"), "conflict");
+  assert.equal(requests.length, 3);
   assert.deepEqual(requests[1].body, { acked_thought: 1 });
   assert.deepEqual(requests[2].body.messages, [
     { id: "feedback:51", role: "assistant", content: "Hindsight thought #51 — checked; already had it: known." },
   ]);
   await hooks.thoughts("", ctx);
-  assert.match(notices.at(-1), /1 known/);
+  assert.match(notices.at(-1), /1 known.*0 pending, 0 failed/);
   await hooks.thoughts("off", ctx);
-  assert.equal(rate(51, "used"), false);
+  assert.equal(await rate(51, "used"), "unavailable");
+});
+
+for (const failure of ["rejected", "missing", "mismatched", "lookup"]) {
+  test(`retries a ${failure} rating with the same ID and verdict`, async t => {
+    const { say, requests, rate, context, hooks, ctx, notices, origins } = pilot(t,
+      n => n === 3 && failure === "rejected" ? new Response(null, { status: 400 }) : reply([note]),
+      {}, () => requests.length === 3 && failure === "lookup" ?
+        new Response(null, { status: 503 }) : Response.json({ thoughts: origins }));
+    say("user", "Deploy");
+    await tick();
+    assert(context());
+    say("assistant", "Done");
+    if (failure === "mismatched") origins[0].feedback = { verdict: "known" };
+    assert.equal(await rate(51, "used"), "failed");
+    await hooks.thoughts("", ctx);
+    assert.match(notices.at(-1), /0 used.*0 pending, 1 failed.*#51.*used/);
+    assert.equal(await rate(51, "known"), "conflict");
+    origins[0].feedback = { verdict: "used" };
+    assert.equal(await rate(51, "used"), "confirmed");
+    assert.deepEqual(requests[3].body.messages, requests[2].body.messages);
+    await hooks.thoughts("", ctx);
+    assert.match(notices.at(-1), /1 used.*0 pending, 0 failed/);
+  });
+}
+
+test("late verification on a previous branch cannot confirm a new branch's rating", async t => {
+  const slow = Promise.withResolvers();
+  const { say, context, hooks, ctx, notices, requests, rate, origins } =
+    pilot(t, () => reply([note]), {}, () => requests.length === 3 ? slow.promise : Response.json({ thoughts: origins }));
+  say("user", "Deploy");
+  await tick();
+  assert(context());
+  say("assistant", "Done");
+  const result = rate(51, "used");
+  await tick();
+  assert.equal(await rate(51, "used"), "pending");
+  hooks.session_tree({}, ctx);
+  slow.resolve(Response.json({ thoughts: [{ number: 51, feedback: { verdict: "used" } }] }));
+  assert.equal(await result, "failed");
+  assert.equal(await rate(51, "used"), "unavailable");
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /0 used.*0 pending, 0 failed/);
+});
+
+test("a lost response can be confirmed without another manual submission", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { say, requests, rate, context, origins } = pilot(t, n => {
+    if (n <= 2) return reply([note]);
+    origins[0].feedback = { verdict: "all_clear" };
+    throw Error("lost reply after commit");
+  });
+  say("user", "Deploy");
+  await tick();
+  assert(context());
+  say("assistant", "Done");
+  const result = rate(51, "all_clear");
+  await tick();
+  for (const delay of [250, 1000, 3000]) {
+    t.mock.timers.tick(delay);
+    await tick();
+  }
+  assert.equal(await result, "confirmed");
+  assert.equal(requests.length, 6);
+  for (const request of requests.slice(3)) assert.deepEqual(request.body, requests[2].body);
+});
+
+test("a full queue reports failure and allows resubmission after it drains", async t => {
+  const { say, requests, rate, context, origins } = pilot(t, () => reply([note]));
+  say("user", "Deploy");
+  await tick();
+  assert(context());
+  say("assistant", "Done");
+  await tick();
+  for (let i = 0; i < 128; i++) say("assistant", "Step " + i, "toolUse");
+  assert.equal(await rate(51, "outdated"), "full");
+  await tick();
+  assert.equal(requests.length, 130);
+  origins[0].feedback = { verdict: "outdated" };
+  assert.equal(await rate(51, "outdated"), "confirmed");
+  assert.equal(requests.length, 131);
 });
 
 test("slow writes are ordered, retry with the same ID, and an outage doesn't block Pi", async t => {

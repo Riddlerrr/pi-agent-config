@@ -42,6 +42,8 @@ function projectFile(cwd: string, path: unknown) {
 }
 
 type Verdict = "used" | "known" | "all_clear" | "outdated";
+type Rating = { number: number; verdict: Verdict; status: "pending" | "confirmed" | "failed" };
+type RatingResult = Rating["status"] | "unavailable" | "conflict" | "full";
 
 function session(api: string, id: string, cwd: string) {
   const url = `${api}/v1/default/banks/homelab/sessions/${encodeURIComponent(id)}`;
@@ -59,7 +61,7 @@ function session(api: string, id: string, cwd: string) {
   let requestIds = new Set<string>();
   const active = new Set<string>();
   const files = new Map<string, { path: string; added: number; removed: number }>();
-  const unrated = new Set<number>();
+  const feedback = new Map<number, Rating | null>(); // null until the first rating attempt
   const ratings = { used: 0, known: 0, all_clear: 0, outdated: 0 };
   const filtered = new Set<number>();
   const pending = new Map<number, {
@@ -94,7 +96,10 @@ function session(api: string, id: string, cwd: string) {
   }
 
   // Append replies omit turn IDs. Check the entire originating span, including multi-step work.
-  type Origin = { seq: number; number: number; from_seq: number; turn_seq: number };
+  type Origin = {
+    seq: number; number: number; from_seq: number; turn_seq: number;
+    feedback?: { verdict: Verdict } | null;
+  };
   async function belongsTo(ids: Set<string>, origin: Origin | undefined, signal: AbortSignal) {
     if (!origin || ids !== requestIds) return false;
     const { from_seq: first, turn_seq: last } = origin;
@@ -105,8 +110,28 @@ function session(api: string, id: string, cwd: string) {
       items.every((turn, i) => turn.seq === first + i && ids.has(turn.id));
   }
 
+  // An append can succeed without applying a verdict, or commit before its reply is lost.
+  async function verify(rating: Rating) {
+    let confirmed = false;
+    try {
+      controller.signal.throwIfAborted();
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(1500)]);
+      const thoughts: Origin[] = (await lookup("", signal)).thoughts;
+      const note = thoughts.find(item => item.number === rating.number);
+      confirmed = !controller.signal.aborted && note?.feedback?.verdict === rating.verdict;
+    } catch { failures++; }
+    rating.status = confirmed ? "confirmed" : "failed";
+    if (confirmed) {
+      ratings[rating.verdict]++;
+      saved++;
+    }
+  }
+
   // One ordered stream for appends, polls and acknowledgements, even during parallel tool runs.
-  function post(payload?: { messages: { id: string; role: string; [key: string]: unknown }[]; [key: string]: unknown }) {
+  function post(
+    payload?: { messages: { id: string; role: string; [key: string]: unknown }[]; [key: string]: unknown },
+    rating?: Rating,
+  ) {
     const ids = requestIds;
     clearTimeout(timer);
     if (queued >= 128) {
@@ -118,7 +143,7 @@ function session(api: string, id: string, cwd: string) {
       if (controller.signal.aborted) return;
       const result = await send(JSON.stringify({ ...payload, acked_thought: ack }));
       if (controller.signal.aborted) return;
-      saved += payload?.messages.length ?? 0;
+      if (!rating) saved += payload?.messages.length ?? 0;
       if (!recording || ids !== requestIds) return;
       const messages = payload?.messages ?? [];
       if (!ids.size && messages[0]?.role !== "user") return;
@@ -158,7 +183,10 @@ function session(api: string, id: string, cwd: string) {
       }
       clearTimeout(timer);
       if (result.checking && Date.now() < pollUntil) timer = setTimeout(post, 1000).unref();
-    }).catch(() => { failures++; }).finally(() => { queued--; });
+    }).catch(() => { failures++; });
+    if (rating) queue = queue.then(() => verify(rating));
+    queue = queue.finally(() => { queued--; });
+    return queue;
   }
 
   return {
@@ -196,7 +224,7 @@ function session(api: string, id: string, cwd: string) {
       if (confirmed) {
         for (const [seq, number] of inFlight) {
           pending.delete(seq);
-          unrated.add(number);
+          if (!feedback.has(number)) feedback.set(number, null);
           ack = seq;
           delivered++;
         }
@@ -228,8 +256,13 @@ function session(api: string, id: string, cwd: string) {
         turn_end: done,
       });
     },
-    rate(number: number, verdict: Verdict) {
-      if (!recording || !Object.hasOwn(ratings, verdict) || !unrated.delete(number)) return false;
+    async rate(number: number, verdict: Verdict): Promise<RatingResult> {
+      const prior = feedback.get(number);
+      if (!recording || !Object.hasOwn(ratings, verdict) || prior === undefined) return "unavailable";
+      if (prior && prior.verdict !== verdict) return "conflict";
+      if (prior && prior.status !== "failed") return prior.status;
+      const rating: Rating = { number, verdict, status: "pending" };
+      feedback.set(number, rating);
       // Hindsight 1.4 reads verdicts from assistant lines and strips them from saved conversations.
       const content = {
         used: `**Thanks to Hindsight thought #${number}**, changed approach.`,
@@ -237,9 +270,13 @@ function session(api: string, id: string, cwd: string) {
         all_clear: `Hindsight thought #${number} — checked; all clear: unrelated.`,
         outdated: `Hindsight thought #${number} — checked; outdated: superseded.`,
       }[verdict];
-      ratings[verdict]++;
-      post({ messages: [{ id: `feedback:${number}`, role: "assistant", content }] });
-      return true;
+      const attempt = post({ messages: [{ id: `feedback:${number}`, role: "assistant", content }] }, rating);
+      if (!attempt) {
+        rating.status = "failed";
+        return "full";
+      }
+      await attempt;
+      return rating.status;
     },
     take(canRate: boolean) {
       if (!recording || !pending.size) return;
@@ -251,9 +288,15 @@ function session(api: string, id: string, cwd: string) {
         (canRate ? "After assessing each note, call thought_feedback with its number and verdict. " : "") + "\n" +
         JSON.stringify(notes.map(([, item]) => item));
     },
-    status: () => `${saved} messages saved, ${queued} pending requests, ${failures} request failures\n` +
-      `Thoughts: ${delivered + pending.size + filtered.size} received, ${delivered} delivered, ${filtered.size} filtered\n` +
-      `Ratings submitted: ${ratings.used} used, ${ratings.known} known, ${ratings.all_clear} all clear, ${ratings.outdated} outdated`,
+    status() {
+      const attempts = [...feedback.values()];
+      const waiting = attempts.filter(r => r?.status === "pending").length;
+      const failed = attempts.flatMap(r => r?.status === "failed" ? [`#${r.number} ${r.verdict}`] : []);
+      return `${saved} messages saved, ${queued} pending requests, ${failures} request failures\n` +
+        `Thoughts: ${delivered + pending.size + filtered.size} received, ${delivered} delivered, ${filtered.size} filtered\n` +
+        `Ratings confirmed: ${ratings.used} used, ${ratings.known} known, ${ratings.all_clear} all clear, ${ratings.outdated} outdated; ` +
+        `${waiting} pending, ${failed.length} failed` + (failed.length ? ` (retry: ${failed.join(", ")})` : "");
+    },
     async close(flush = false) {
       clearTimeout(timer);
       if (flush) await Promise.race([queue, new Promise(resolve => setTimeout(resolve, 750).unref())]);
@@ -338,5 +381,5 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify(`Hindsight Thoughts: ${live ? live.status() : "off"}`, "info");
     },
   });
-  return (number: number, verdict: Verdict) => live?.rate(number, verdict) ?? false;
+  return async (number: number, verdict: Verdict): Promise<RatingResult> => live?.rate(number, verdict) ?? "unavailable";
 }
