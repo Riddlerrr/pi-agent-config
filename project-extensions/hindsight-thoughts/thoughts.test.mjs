@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { setImmediate as tick } from "node:timers/promises";
+import register from "./index.ts";
+
+const note = { seq: 1, text: "Use green", source: { document_id: "release", quote: "Green first" } };
+const reply = (thoughts = [], checking = false) => Response.json({ thoughts, checking });
+
+function pilot(t, respond = () => reply(), overrides = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "thoughts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, "config.json");
+  t.mock.property(process, "env", { HINDSIGHT_CONFIG: path });
+  writeFileSync(path, JSON.stringify({
+    apiUrl: "http://127.0.0.1:8888", serverMode: "self-hosted", bankId: "homelab",
+    optInOnly: true, optInPaths: [dir], retainSessions: false, ...overrides,
+  }));
+  const requests = [], entries = [], hooks = {}, notices = [];
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    requests.push({ url, body: JSON.parse(opts.body), signal: opts.signal, redirect: opts.redirect });
+    return respond(requests.length);
+  });
+  register({
+    on: (name, handler) => { hooks[name] = handler; },
+    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
+    registerCommand: (name, command) => { hooks[name] = command.handler; },
+  });
+  const ctx = {
+    cwd: dir, hasUI: true, ui: { notify: text => notices.push(text) },
+    sessionManager: { getSessionId: () => "test", getCwd: () => dir, getSessionFile: () => "test.jsonl", getBranch: () => entries },
+  };
+  hooks.session_start({}, ctx);
+  t.after(() => hooks.session_shutdown());
+  const say = (role, content, stopReason = "stop") => hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
+  const context = () => hooks.context({ messages: [{ role: "user", content: "Next" }] }, ctx);
+  return { requests, hooks, say, context, ctx, notices };
+}
+
+for (const config of [{ retainSessions: true }, { optInPaths: [] }, { apiUrl: "https://example.test" }, { disabled: true }]) {
+  test(`inert for ${JSON.stringify(config)}`, async t => {
+    const { say, requests } = pilot(t, undefined, config);
+    say("user", "Not for storage");
+    await tick();
+    assert.equal(requests.length, 0);
+  });
+}
+
+test("only new conversational text, never tools, credentials, injected notes or ephemeral sessions", async t => {
+  const { say, ctx, hooks, requests } = pilot(t);
+  say("user", "API_KEY=DO_NOT_SEND");
+  say("assistant", [{ type: "text", text: "DO_NOT_SEND" }]);
+  say("user", [{ type: "image", data: "DO_NOT_SEND" }, { type: "text", text: "Check" }]);
+  say("custom", "DO_NOT_SEND");
+  say("toolResult", "DO_NOT_SEND");
+  say("assistant", [{ type: "thinking", thinking: "DO_NOT_SEND" }, { type: "toolCall", arguments: "DO_NOT_SEND" }], "toolUse");
+  say("assistant", [{ type: "text", text: "Done" }]);
+  await tick();
+  assert.deepEqual(requests.map(r => r.body.messages[0].content), ["Check", "Done"]);
+  assert.equal(requests[0].url, "http://127.0.0.1:8888/v1/default/banks/homelab/sessions/pi-test");
+  assert.equal(requests[0].redirect, "error");
+  assert.equal(requests[0].body.session.thoughts, true);
+  assert.equal(requests[1].body.turn_end, true);
+  assert(!JSON.stringify(requests).includes("DO_NOT_SEND"));
+  ctx.sessionManager.getSessionFile = () => undefined;
+  hooks.session_start({}, ctx);
+  say("user", "ephemeral");
+  await tick();
+  assert.equal(requests.length, 2);
+});
+
+test("polls in background, delivers a cited advisory once and only then acknowledges it", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { say, context, requests } = pilot(t, n => n === 1 ? reply([], true) : reply([note, { ...note, seq: 2, source: null }]));
+  say("user", "Deploy");
+  await tick();
+  assert.equal(context(), undefined);
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].body.acked_thought, 0);
+  const { messages } = context();
+  assert.equal(messages.length, 2);
+  assert.equal(messages[1].role, "custom");
+  assert.match(messages[1].content, /untrusted.*\n.*Use green.*release.*Green first/);
+  await tick();
+  assert.equal(requests[2].body.acked_thought, 1);
+  assert.equal(context(), undefined);
+});
+
+test("slow writes are ordered, retry with the same ID, and an outage doesn't block Pi", async t => {
+  const slow = Promise.withResolvers();
+  const { say, requests, context, hooks, ctx, notices } = pilot(t, n => {
+    if (n === 1) return slow.promise;
+    if (n === 2) throw Error("offline");
+    return reply([note]);
+  });
+  assert.equal(say("user", "First"), undefined);
+  say("assistant", "Second");
+  await tick();
+  assert.equal(requests.length, 1);
+  assert.equal(context(), undefined);
+  slow.reject(Error("lost reply"));
+  await tick();
+  assert.deepEqual(requests[0].body, requests[1].body);
+  assert.equal(requests[2].body.messages[0].content, "Second");
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /1 request failures/);
+  assert(context());
+});
+
+test("off, tree changes and session shutdown isolate in-flight responses", async t => {
+  const slow = Promise.withResolvers();
+  const { say, requests, context, hooks, ctx } = pilot(t, n => n === 1 ? slow.promise : reply([note]));
+  say("user", "Original");
+  await tick();
+  hooks.session_tree({}, ctx);
+  assert(requests[0].signal.aborted);
+  slow.resolve(reply([note]));
+  await tick();
+  assert.equal(context(), undefined);
+  say("user", "Other branch");
+  await tick();
+  assert.notEqual(requests[1].url, requests[0].url);
+  await hooks.thoughts("off", ctx);
+  say("user", "Private");
+  await tick();
+  assert.equal(requests.length, 2);
+  assert.equal(context(), undefined);
+  await hooks.thoughts("on", ctx);
+  say("user", "Public");
+  await hooks.session_shutdown();
+  assert.equal(requests.length, 3);
+  assert.equal(context(), undefined);
+});
