@@ -9,7 +9,7 @@ import register from "./pilot.ts";
 const note = { seq: 1, number: 51, text: "Use green", source: { document_id: "release", quote: "Green first" } };
 const reply = (thoughts = [], checking = false) => Response.json({ thoughts, checking });
 
-function pilot(t, respond = () => reply(), overrides = {}, lookup) {
+function pilot(t, respond = () => reply(), overrides = {}, lookup, thoughts = true) {
   const dir = mkdtempSync(join(tmpdir(), "thoughts-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "config.json");
@@ -36,13 +36,13 @@ function pilot(t, respond = () => reply(), overrides = {}, lookup) {
     requests.push({ url, body, signal: opts.signal, redirect: opts.redirect });
     return respond(requests.length);
   });
-  const rate = register({
+  const { rate, reflectionPrompt } = register({
     getActiveTools: () => ["thought_feedback"],
     getCommands: () => [{ source: "prompt", name: "review" }],
     on: (name, handler) => { hooks[name] = handler; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
     registerCommand: (name, command) => { hooks[name] = command.handler; },
-  });
+  }, thoughts);
   const ctx = {
     cwd: dir, hasUI: true, ui: { notify: text => notices.push(text) },
     sessionManager: { getSessionId: () => "test", getCwd: () => dir, getSessionFile: () => "test.jsonl", getBranch: () => entries },
@@ -57,8 +57,54 @@ function pilot(t, respond = () => reply(), overrides = {}, lookup) {
     return hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
   };
   const context = () => hooks.context({ messages: [{ role: "user", content: "Next" }] }, ctx);
-  return { requests, hooks, rate, say, context, ctx, notices, origins };
+  return { requests, hooks, rate, say, context, ctx, notices, origins, reflectionPrompt };
 }
+
+test("recording without Thoughts ignores even replayed advice and never polls", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { hooks, ctx, requests, rate, say, notices } = pilot(t, () => reply([note], true), {}, undefined, false);
+  say("user", "Check");
+  await tick();
+  hooks.tool_call({ toolCallId: "one" });
+  hooks.tool_result({ toolName: "read", toolCallId: "one", isError: false });
+  say("assistant", "Done");
+  await tick();
+  t.mock.timers.tick(2000);
+  await tick();
+  assert.equal(requests.length, 3);
+  for (const { body } of requests) {
+    assert.equal(body.session.thoughts, false);
+    assert.equal(body.acked_thought, undefined);
+  }
+  assert.equal(requests[0].body.state, undefined);
+  assert.equal(requests[1].body.messages[1].content, "ok");
+  assert.equal(hooks.context, undefined);
+  assert.equal(await rate(51, "used"), "unavailable");
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /4 messages saved.*Thoughts: off/s);
+});
+
+test("reflection only sees matched, safe original input without consuming recording", async t => {
+  const { hooks, ctx, reflectionPrompt, requests } = pilot(t);
+  const expanded = '<skill name="check" location="/private">\nBODY\n</skill>\n\nlater';
+  assert.equal(reflectionPrompt("unmatched"), undefined);
+  hooks.input({ text: "/skill:check later" });
+  assert.equal(reflectionPrompt(expanded), "/skill:check later");
+  hooks.message_end({ message: { role: "user", content: expanded, timestamp: 123 } });
+  await tick();
+  assert.equal(requests[0].body.messages[0].content, "/skill:check later");
+  hooks.input({ text: "token=DO_NOT_SEND" });
+  assert.equal(reflectionPrompt("token=DO_NOT_SEND"), undefined);
+  hooks.input({ text: "/review infra" });
+  hooks.before_agent_start({ messageType: "user", prompt: "EXPANDED" });
+  assert.equal(reflectionPrompt("EXPANDED"), "/review infra");
+  await hooks.thoughts("off", ctx);
+  assert.equal(reflectionPrompt("EXPANDED"), undefined);
+  ctx.sessionManager.getSessionFile = () => undefined;
+  hooks.session_start({}, ctx);
+  hooks.input({ text: "ephemeral" });
+  assert.equal(reflectionPrompt("ephemeral"), undefined);
+});
 
 for (const config of [{ retainSessions: true }, { optInPaths: [] }, { apiUrl: "https://example.test" }, { disabled: true }]) {
   test(`inert for ${JSON.stringify(config)}`, async t => {

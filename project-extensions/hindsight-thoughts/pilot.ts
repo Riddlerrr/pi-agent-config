@@ -45,7 +45,7 @@ type Verdict = "used" | "known" | "all_clear" | "outdated";
 type Rating = { number: number; verdict: Verdict; status: "pending" | "confirmed" | "failed" };
 type RatingResult = Rating["status"] | "unavailable" | "conflict" | "full";
 
-function session(api: string, id: string, cwd: string) {
+function session(api: string, id: string, cwd: string, thoughts: boolean) {
   const url = `${api}/v1/default/banks/homelab/sessions/${encodeURIComponent(id)}`;
   const controller = new AbortController();
   let queue = Promise.resolve();
@@ -141,10 +141,12 @@ function session(api: string, id: string, cwd: string) {
     queued++;
     queue = queue.then(async () => {
       if (controller.signal.aborted) return;
-      const result = await send(JSON.stringify({ ...payload, acked_thought: ack }));
+      // A tool append may be the first successful write to a previously enabled session.
+      const options = thoughts ? { acked_thought: ack } : { session: { thoughts: false } };
+      const result = await send(JSON.stringify({ ...options, ...payload }));
       if (controller.signal.aborted) return;
       if (!rating) saved += payload?.messages.length ?? 0;
-      if (!recording || ids !== requestIds) return;
+      if (!thoughts || !recording || ids !== requestIds) return;
       const messages = payload?.messages ?? [];
       if (!ids.size && messages[0]?.role !== "user") return;
       for (const message of messages) ids.add(message.id);
@@ -249,9 +251,9 @@ function session(api: string, id: string, cwd: string) {
       const key = createHash("sha256").update(JSON.stringify([role, timestamp, content])).digest("hex");
       pollUntil = Date.now() + 30_000;
       post({
-        session: { thoughts: true, document: true, index_tool_output: false,
+        session: { thoughts, document: true, index_tool_output: false,
           tags: ["source:chat", "harness:pi"], metadata: { harness: "pi" } },
-        ...(role === "user" ? { state: { thought_query: thoughtQuery, files: [] } } : {}),
+        ...(thoughts && role === "user" ? { state: { thought_query: thoughtQuery, files: [] } } : {}),
         messages: content ? [{ id: key, role, content, timestamp: new Date(timestamp).toISOString() }] : [],
         turn_end: done,
       });
@@ -289,10 +291,12 @@ function session(api: string, id: string, cwd: string) {
         JSON.stringify(notes.map(([, item]) => item));
     },
     status() {
+      const summary = `${saved} messages saved, ${queued} pending requests, ${failures} request failures\n`;
+      if (!thoughts) return summary + "Thoughts: off";
       const attempts = [...feedback.values()];
       const waiting = attempts.filter(r => r?.status === "pending").length;
       const failed = attempts.flatMap(r => r?.status === "failed" ? [`#${r.number} ${r.verdict}`] : []);
-      return `${saved} messages saved, ${queued} pending requests, ${failures} request failures\n` +
+      return summary +
         `Thoughts: ${delivered + pending.size + filtered.size} received, ${delivered} delivered, ${filtered.size} filtered\n` +
         `Ratings confirmed: ${ratings.used} used, ${ratings.known} known, ${ratings.all_clear} all clear, ${ratings.outdated} outdated; ` +
         `${waiting} pending, ${failed.length} failed` + (failed.length ? ` (retry: ${failed.join(", ")})` : "");
@@ -306,7 +310,7 @@ function session(api: string, id: string, cwd: string) {
   };
 }
 
-export default function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI, thoughts = false) {
   let live: ReturnType<typeof session> | undefined;
   let paused = false;
   const inputs: { raw: string; expanded?: string }[] = [];
@@ -325,13 +329,16 @@ export default function (pi: ExtensionAPI) {
   });
   pi.on("agent_end", () => { inputs.length = 0; });
 
-  function original(text: string) {
+  function original(text: string, consume = true) {
     // Match delivered inputs, not FIFO: steering may overtake a queued follow-up or be cancelled.
     const skill = /^<skill name="([^"]+)" location="[^"]+">\n[\s\S]*?\n<\/skill>(?:\n\n([\s\S]+))?$/.exec(text);
     const command = skill ? `/skill:${skill[1]} ${skill[2] ?? ""}`.trim() : text;
     const index = inputs.findIndex(i => i.raw === command || i.expanded === text);
     // No reliable pairing for ambiguous transformations (including queued template expansions).
-    return index < 0 ? "" : inputs.splice(index, 1)[0].raw;
+    if (index < 0) return "";
+    const { raw } = inputs[index];
+    if (consume) inputs.splice(index, 1);
+    return raw;
   }
   function start(ctx: ExtensionContext, branch = false) {
     inputs.length = 0;
@@ -344,7 +351,7 @@ export default function (pi: ExtensionAPI) {
     if (branch) pi.appendEntry(marker, randomUUID());
     const split = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === marker);
     const suffix = split?.type === "custom" && typeof split.data === "string" ? `-${split.data}` : "";
-    live = session(api, `pi-${ctx.sessionManager.getSessionId()}${suffix}`, ctx.cwd);
+    live = session(api, `pi-${ctx.sessionManager.getSessionId()}${suffix}`, ctx.cwd, thoughts);
   }
   pi.on("session_start", (_, ctx) => { paused = false; start(ctx); });
   pi.on("session_tree", (_, ctx) => start(ctx, true));
@@ -363,7 +370,7 @@ export default function (pi: ExtensionAPI) {
     const content = message.role === "user" ? original(text.trim()) : text.trim();
     live.append(message.role, content, message.timestamp, message.role === "assistant" ? message.stopReason : undefined);
   });
-  pi.on("context", (event, ctx) => {
+  if (thoughts) pi.on("context", (event, ctx) => {
     const content = live?.take(pi.getActiveTools().includes("thought_feedback"));
     if (!content) return;
     if (ctx.hasUI) ctx.ui.notify("Hindsight: added a sourced advisory to this request", "info");
@@ -372,14 +379,22 @@ export default function (pi: ExtensionAPI) {
     }] };
   });
   pi.registerCommand("thoughts", {
-    description: "Hindsight status or /thoughts off|on (recording and advice until reload)",
+    description: "Hindsight status or /thoughts off|on (pause or resume automatic memory)",
     async handler(args, ctx) {
       if (args.trim() === "off" || args.trim() === "on") {
         paused = args.trim() === "off";
         if (paused || !live) start(ctx, true);
       }
-      ctx.ui.notify(`Hindsight Thoughts: ${live ? live.status() : "off"}`, "info");
+      ctx.ui.notify(`Hindsight recording: ${live ? live.status() : "off"}`, "info");
     },
   });
-  return async (number: number, verdict: Verdict): Promise<RatingResult> => live?.rate(number, verdict) ?? "unavailable";
+  return {
+    reflectionPrompt(prompt: string) {
+      const raw = live && original(prompt.trim(), false);
+      return raw && !sensitive.test(raw) ? raw : undefined;
+    },
+    async rate(number: number, verdict: Verdict): Promise<RatingResult> {
+      return live?.rate(number, verdict) ?? "unavailable";
+    },
+  };
 }

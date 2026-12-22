@@ -1,10 +1,29 @@
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { Type } from "typebox";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionHandler } from "@earendil-works/pi-coding-agent";
 import register from "./pilot.ts";
 
-export default function (pi: ExtensionAPI) {
-  const rate = register(pi);
+export default async function (pi: ExtensionAPI) {
+  const thoughts = process.env.PI_HINDSIGHT_THOUGHTS === "1";
+  const { rate, reflectionPrompt } = register(pi, thoughts);
+
+  // The official adapter otherwise reflects expanded skills/templates, even for ephemeral sessions.
+  const path = join(homedir(), ".local/share/homelab-pi-hindsight/.hindsight/coding-agents/dist/pi.js");
+  const { default: official } = await import(path);
+  const client = Object.create(pi);
+  client.on = (name: string, handler: ExtensionHandler<BeforeAgentStartEvent, BeforeAgentStartEventResult>) => {
+    if (name !== "before_agent_start") return Reflect.apply(pi.on, pi, [name, handler]);
+    return pi.on(name, (event, ctx) => {
+      if (event.messageType !== "user") return;
+      const prompt = reflectionPrompt(event.prompt);
+      if (prompt) return handler({ ...event, prompt }, ctx);
+    });
+  };
+  await official(client);
+
+  if (!thoughts) return;
   pi.registerTool({
     name: "thought_feedback",
     label: "Rate Hindsight advice",

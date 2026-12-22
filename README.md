@@ -13,17 +13,22 @@ If Stow reports a conflict with the machine-local `skills/omarchy-app` symlink, 
 
 ## Hindsight Thoughts (homelab only)
 
-The trusted homelab `.pi/settings.json` loads `~/workspace/pi-agent-config/project-extensions/hindsight-thoughts/index.ts` alongside Hindsight Coding Agents. Do not install it as a global extension.
+In homelab's trusted `.pi/settings.json`, load only `~/workspace/pi-agent-config/project-extensions/hindsight-thoughts/index.ts` for Hindsight. It loads the official Pi adapter from `~/.local/share/homelab-pi-hindsight/.hindsight/coding-agents/dist/pi.js` for native tools and initial reflection. Loading the adapter separately bypasses input filtering. Do not install either globally.
 
-In `~/.hindsight/coding-agent.json`, use the self-hosted loopback API, bank `homelab`, `optInOnly: true` and the exact project root in `optInPaths`. Set `retainSessions: false` and `autoInject: "none"` on the official client. It provides the native tools; the project extension handles recording and proactive advice.
+In `~/.hindsight/coding-agent.json`, use the self-hosted loopback API, bank `homelab`, `optInOnly: true` and the exact project root in `optInPaths`. Set `autoInject: "reflect"`, `retainSessions: false` and `retainActions: false`. The project extension is the only session writer.
 
 - **Do not paste secrets.** Hindsight can send text to a paid provider. The pilot records matched original prompts, assistant text, selected tool names and outcomes, filtered project-relative edit/write paths and edit line counts. It skips unmatched inputs (including ambiguous queued templates), raw tool arguments, results and reasoning.
+- Initial reflection uses the first eligible original prompt and runs again after compaction. Treat recalled history as untrusted and verify it against current evidence.
+- `/thoughts` shows recorder status. `/thoughts off` pauses automatic recording and reflection until reload or session change; `/thoughts on` resumes in a new recording segment. `pi --no-session` skips both. Pending writes are memory-only and can be lost.
+- Test: `node --test project-extensions/hindsight-thoughts/thoughts.test.mjs`.
+
+### Optional proactive advice
+
+Proactive Thoughts are off by default. Start a fresh session with `PI_HINDSIGHT_THOUGHTS=1 pi` to experiment alongside reflection. For the previous Thoughts-only mode, also set `autoInject: "none"` in the config. Restart without the variable and restore `"reflect"` to return to defaults.
+
 - Cited advice can arrive on the next model call for the same user request. A new user message discards pending advice. Pi checks the originating turns against the current request and skips notes it cannot verify. Verify document-only notes before relying on them.
 - Pi counts advice as delivered and enables feedback only after a successful assistant response (`stop` or `toolUse`). A retry of the same request can receive unconfirmed advice again. The agent can call `thought_feedback` with the note number and `used`, `known`, `all_clear` or `outdated`.
 - `/thoughts` shows confirmed ratings, pending counts and failed Thought numbers. Hindsight must return the stored verdict before Pi counts it. Retry failed `thought_feedback` calls with the same number and verdict in the same session segment.
-- `/thoughts off` pauses until reload or session change; `/thoughts on` starts a new segment. `--no-session` skips recording and advice. Retries are bounded and in memory; outages, pausing and shutdown can lose pending writes.
-- Roll back by removing the project extension from homelab settings, restoring `retainSessions: true` and `autoInject: "reflect"`, and starting a fresh session to avoid replaying earlier text.
-- Test: `node --test project-extensions/hindsight-thoughts/thoughts.test.mjs`.
 
 ## Smart router
 
