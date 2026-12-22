@@ -62,6 +62,8 @@ test("only new conversational text, never tools, credentials, injected notes or 
   assert.equal(requests[0].url, "http://127.0.0.1:8888/v1/default/banks/homelab/sessions/pi-test");
   assert.equal(requests[0].redirect, "error");
   assert.equal(requests[0].body.session.thoughts, true);
+  assert.match(requests[0].body.state.thought_query, /decisions.*rollback.*current evidence/);
+  assert.equal(requests[1].body.state, undefined);
   assert.equal(requests[1].body.turn_end, true);
   assert(!JSON.stringify(requests).includes("DO_NOT_SEND"));
   ctx.sessionManager.getSessionFile = () => undefined;

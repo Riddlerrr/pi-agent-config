@@ -25,6 +25,11 @@ function endpoint(ctx: ExtensionContext): string | undefined {
 // Skip suspect messages entirely. This is not a substitute for keeping secrets out of chat.
 const sensitive = /-----BEGIN [\w ]*PRIVATE KEY-----|\bbearer\s+\S+|(?:password|passwd|secret|token|api[_-]?key)["']?\s*[:=]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,}|:\/\/[^\s/]+:[^\s/]+@/i;
 
+const thoughtQuery = "For homelab infrastructure and coding work, recall relevant decisions and their rationale. " +
+  "Include exact values, conditions, exceptions, safety and rollback requirements. Distinguish decisions from " +
+  "historical implementation details. Never infer current configuration from old code. Flag conflicts for " +
+  "verification; current evidence and newer user decisions take precedence.";
+
 function session(api: string, id: string) {
   const url = `${api}/v1/default/banks/homelab/sessions/${encodeURIComponent(id)}`;
   const controller = new AbortController();
@@ -91,6 +96,7 @@ function session(api: string, id: string) {
       post({
         session: { thoughts: true, document: true, index_tool_output: false,
           tags: ["source:chat", "harness:pi"], metadata: { harness: "pi" } },
+        ...(role === "user" ? { state: { thought_query: thoughtQuery } } : {}),
         messages: content ? [{ id: key, role, content, timestamp: new Date(timestamp).toISOString() }] : [],
         turn_end: done,
       });
