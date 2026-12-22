@@ -2,8 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import timers from "node:timers/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { join, relative, resolve } from "node:path";
+import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
 // Use the official client's local endpoint only when it has relinquished recording.
 function endpoint(ctx: ExtensionContext): string | undefined {
@@ -31,7 +31,15 @@ const thoughtQuery = "For homelab infrastructure and coding work, recall relevan
   "historical implementation details. Never infer current configuration from old code. Flag conflicts for " +
   "verification; current evidence and newer user decisions take precedence.";
 
-function session(api: string, id: string) {
+function projectFile(cwd: string, path: unknown) {
+  if (typeof path !== "string") return;
+  const name = relative(cwd, resolve(cwd, path));
+  if (!/^[\w-][\w./-]{0,255}$/.test(name) || name.includes("/.") || sensitive.test(name) ||
+      /(?:^|\/)(?:state|backups?|private|node_modules)(?:\/|$)|secret|credential|password|token|key|auth|\.env|\.pem|\.p12|\.sqlite|\.db$/i.test(name)) return;
+  return name;
+}
+
+function session(api: string, id: string, cwd: string) {
   const url = `${api}/v1/default/banks/homelab/sessions/${encodeURIComponent(id)}`;
   const controller = new AbortController();
   let queue = Promise.resolve();
@@ -43,6 +51,8 @@ function session(api: string, id: string) {
   let saved = 0;
   let queued = 0;
   let recording = false;
+  const active = new Set<string>();
+  const files = new Map<string, { path: string; added: number; removed: number }>();
   const filtered = new Set<number>();
   const pending = new Map<number, {
     number: number; advice: string; document: string; quote?: string; mentioned_at?: string;
@@ -103,8 +113,41 @@ function session(api: string, id: string) {
   }
 
   return {
+    started(call: string) {
+      if (recording) active.add(call);
+    },
+    activity(event: ToolResultEvent) {
+      if (!active.delete(event.toolCallId) || !recording) return;
+      const { toolName: name, isError } = event;
+      if (!["read", "edit", "write", "bash", "grep", "find", "ls", "codemode"].includes(name)) return;
+      let state;
+      if (!isError && (name === "edit" || name === "write")) {
+        const path = projectFile(cwd, event.input.path);
+        if (path && (files.has(path) || files.size < 100)) {
+          const file = files.get(path) ?? { path, added: 0, removed: 0 };
+          const details = event.details;
+          if (name === "edit" && details && typeof details === "object" && "diff" in details && typeof details.diff === "string") {
+            file.added += details.diff.match(/^\+/gm)?.length ?? 0;
+            file.removed += details.diff.match(/^-/gm)?.length ?? 0;
+          }
+          files.set(path, file);
+          state = { files: Array.from(files.values(), f => ({ ...f })) };
+        }
+      }
+      // Never forward the original call ID, arguments, diff, or result, even on failure.
+      const id = randomUUID();
+      pollUntil = Date.now() + 30_000;
+      post({ state, messages: [
+        { id: id + ":call", role: "assistant", tool_calls: [{ id, type: "function", function: { name, arguments: {} } }] },
+        { id: id + ":result", role: "tool", tool_call_id: id, content: isError ? "failed" : "ok", is_error: isError },
+      ] });
+    },
     append(role: "user" | "assistant", content: string, timestamp: number, done: boolean) {
-      if (role === "user") recording = Boolean(content);
+      if (role === "user") {
+        recording = Boolean(content);
+        files.clear();
+        active.clear();
+      }
       if (!recording) return;
       if (sensitive.test(content)) {
         recording = false;
@@ -116,7 +159,7 @@ function session(api: string, id: string) {
       post({
         session: { thoughts: true, document: true, index_tool_output: false,
           tags: ["source:chat", "harness:pi"], metadata: { harness: "pi" } },
-        ...(role === "user" ? { state: { thought_query: thoughtQuery } } : {}),
+        ...(role === "user" ? { state: { thought_query: thoughtQuery, files: [] } } : {}),
         messages: content ? [{ id: key, role, content, timestamp: new Date(timestamp).toISOString() }] : [],
         turn_end: done,
       });
@@ -181,7 +224,7 @@ export default function (pi: ExtensionAPI) {
     if (branch) pi.appendEntry(marker, randomUUID());
     const split = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === marker);
     const suffix = split?.type === "custom" && typeof split.data === "string" ? `-${split.data}` : "";
-    live = session(api, `pi-${ctx.sessionManager.getSessionId()}${suffix}`);
+    live = session(api, `pi-${ctx.sessionManager.getSessionId()}${suffix}`, ctx.cwd);
   }
   pi.on("session_start", (_, ctx) => { paused = false; start(ctx); });
   pi.on("session_tree", (_, ctx) => start(ctx, true));
@@ -191,6 +234,8 @@ export default function (pi: ExtensionAPI) {
     live = undefined;
     await old?.close(true);
   });
+  pi.on("tool_call", event => { live?.started(event.toolCallId); });
+  pi.on("tool_result", event => { live?.activity(event); });
   pi.on("message_end", ({ message }) => {
     if (!live || (message.role !== "user" && message.role !== "assistant")) return;
     if (message.role === "assistant" && ["aborted", "error"].includes(message.stopReason)) return;

@@ -100,6 +100,34 @@ test("pairs original commands with delivered prompts, not cancelled or reordered
   assert.deepEqual(requests.map(r => r.body.messages[0].content), ["/review config", "steer", "/skill:check later"]);
 });
 
+test("reports only paired tool outcomes and safe project edit statistics", async t => {
+  const { hooks, ctx, say, requests } = pilot(t);
+  const tool = (toolName, path, isError = false) => {
+    const event = { toolName, toolCallId: "DO_NOT_SEND", input: { path, command: "DO_NOT_SEND" },
+      content: [{ type: "text", text: "DO_NOT_SEND" }], isError, details: { diff: "+1 DO_NOT_SEND\n-1 DO_NOT_SEND" } };
+    hooks.tool_call(event, ctx);
+    hooks.tool_result(event, ctx);
+  };
+  tool("read", "skip");
+  say("user", "Check");
+  tool("edit", join(ctx.cwd, "src/server.ts"));
+  tool("edit", "src/server.ts");
+  tool("bash", "", true);
+  for (const path of ["../outside", ".env", "paperclip/state/db", "private/keys", "a/.hidden", "file.pem"]) tool("write", path);
+  tool("custom_DO_NOT_SEND", "");
+  say("user", "token=DO_NOT_SEND");
+  tool("read", "skip");
+  await tick();
+  assert.equal(requests.length, 10);
+  assert.deepEqual(requests[2].body.state.files, [{ path: "src/server.ts", added: 2, removed: 2 }]);
+  assert.deepEqual(requests.slice(3).map(r => r.body.state), Array(7).fill(undefined));
+  const [call, result] = requests[3].body.messages;
+  assert.deepEqual(call.tool_calls[0].function, { name: "bash", arguments: {} });
+  assert.equal(result.is_error, true);
+  assert.equal(result.tool_call_id, call.tool_calls[0].id);
+  assert(!JSON.stringify(requests).includes("DO_NOT_SEND"));
+});
+
 test("polls in background, delivers a cited advisory once and only then acknowledges it", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const { say, context, requests } = pilot(t, n => n === 1 ? reply([], true) : reply([note, { ...note, seq: 2, source: null }]));
