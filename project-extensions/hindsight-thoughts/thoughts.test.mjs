@@ -122,13 +122,21 @@ for (const config of [{ retainSessions: true }, { mapPathToBank: {} }, { apiUrl:
   });
 }
 
-for (const [repo, bank] of [["unclass", "homelab"], ["pi-pets", "pi-pets"], ["pete", "OPEN"], ["unclass-storefront", "unclass"]]) {
+for (const [repo, bank] of [
+  ["unclass", "homelab"], ["pi-pets", "pi-pets"], ["pete", "unclass"], ["pete", "open"],
+  ["unclass-storefront", "OPEN"], ["unclass-teachers", "homelab"], ["unclass-claude-plugin", "pi-stick"],
+  ["unclass-other", "unclass"],
+]) {
   test(`reject unsupported mapping ${repo} to ${bank}`, t => assert.equal(project(t, repo, bank), undefined));
 }
 
-for (const [repo, bank, topic, label] of [
+for (const [repo, bank, topic, label, sessionId = "pi-test"] of [
   ["unclass", "unclass", "tenant", "school tenancy"],
   ["pi-pets", "pi-stick", "docker", "host and container isolation"],
+  ["pete", "OPEN", "Pundit", "authorization"],
+  ["unclass-storefront", "unclass", "Astro", "static site", "unclass-storefront-pi-test"],
+  ["unclass-claude-plugin", "unclass", "plugin manifest", "plugin packaging", "unclass-claude-plugin-pi-test"],
+  ["unclass-teachers", "unclass", "pg-boss", "job processing", "unclass-teachers-pi-test"],
 ]) {
   test(`${repo} sends only project labels and safe outcomes to ${bank}`, async t => {
     const { hooks, ctx, requests, reflectionPrompt, say } = pilot(t, undefined, { repo, bank }, undefined, false);
@@ -136,17 +144,18 @@ for (const [repo, bank, topic, label] of [
     hooks.input({ text: raw });
     assert.equal(reflectionPrompt(raw), `${repo} development topics: ${label}.`);
     hooks.input({ text: "PRIVATE" });
-    assert.equal(reflectionPrompt("PRIVATE"), `${repo} development decisions and constraints`);
+    const restricted = repo === "unclass-teachers" || repo === "unclass-claude-plugin";
+    assert.equal(reflectionPrompt("PRIVATE"), restricted ? undefined : `${repo} development decisions and constraints`);
     hooks.input({ text: `${topic} token=PRIVATE` });
     assert.equal(reflectionPrompt(`${topic} token=PRIVATE`), undefined);
     hooks.message_end({ message: { role: "user", content: raw, timestamp: 123 } });
     hooks.tool_call({ toolCallId: "PRIVATE" });
     hooks.tool_result({ toolName: "edit", toolCallId: "PRIVATE", input: { path: "PRIVATE.ts" }, isError: false });
-    say("assistant", `PRIVATE ${topic} result`);
+    say("assistant", `Reviewed PRIVATE ${topic} implementation`);
     await tick();
     assert.equal(requests.length, 3);
     for (const { url, body } of requests) {
-      assert.equal(new URL(url).pathname, `/v1/default/banks/${bank}/sessions/pi-test`);
+      assert.equal(new URL(url).pathname, `/v1/default/banks/${bank}/sessions/${sessionId}`);
       assert.equal(body.session.thoughts, false);
       assert.doesNotMatch(JSON.stringify(body), /PRIVATE|example|https/);
       assert.ok(body.session.tags.includes(`repo:${repo}`));
@@ -162,6 +171,27 @@ for (const [repo, bank, topic, label] of [
     say("user", raw);
     await tick();
     assert.equal(requests.length, 3);
+  });
+}
+
+for (const [repo, engineering, excluded] of [
+  ["unclass-claude-plugin", "Fix the plugin manifest", ["Write a lesson via MCP", "Review a lesson plan using the plugin manifest", "Review the quiz in the plugin", "Create a vocabulary test"]],
+  ["unclass-teachers", "Fix pg-boss retries in unclass-teachers", ["Find a teacher via MCP", "Review lead profiles with pg-boss", "Review prospect emails via MCP", "Test outreach drafts"]],
+]) {
+  test(`${repo} skips out-of-scope requests even after an engineering turn`, async t => {
+    const { hooks, reflectionPrompt, requests, say } = pilot(t, undefined, { repo, bank: "unclass" }, undefined, false);
+    say("user", engineering);
+    say("assistant", "Done");
+    for (const raw of excluded) {
+      hooks.input({ text: raw });
+      assert.equal(reflectionPrompt(raw), undefined);
+      hooks.message_end({ message: { role: "user", content: raw, timestamp: 123 } });
+      hooks.tool_call({ toolCallId: "read" });
+      hooks.tool_result({ toolName: "read", toolCallId: "read", isError: false });
+      say("assistant", engineering);
+    }
+    await tick();
+    assert.equal(requests.length, 2);
   });
 }
 

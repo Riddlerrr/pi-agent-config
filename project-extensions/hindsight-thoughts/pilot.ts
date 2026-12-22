@@ -5,7 +5,15 @@ import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
-const banks = { homelab: "homelab", unclass: "unclass", "pi-pets": "pi-stick" } as const;
+const banks = {
+  homelab: "homelab",
+  unclass: "unclass",
+  "unclass-storefront": "unclass",
+  "unclass-claude-plugin": "unclass",
+  "unclass-teachers": "unclass",
+  "pi-pets": "pi-stick",
+  pete: "OPEN",
+} as const;
 type Repo = keyof typeof banks;
 
 // The official adapter also matches ancestors and worktrees. Only accept exact, unambiguous roots.
@@ -47,6 +55,32 @@ const topics = {
     "Rails and database": /\b(?:rails|activerecord|postgres\w*|migrations?|database)\b/i,
     "UI components": /\b(?:turbo|phlex|stimulus|tailwind|components?|accessibility)\b/i,
   },
+  "unclass-storefront": {
+    "static site": /\b(?:astro|ssg|sitemap|seo|landing page)\b/i,
+    "UI components": /\b(?:svelte|tailwind|components?|accessibility|css)\b/i,
+    "localization": /\b(?:i18n|locales?|translations?|locali[sz]ation)\b/i,
+    "signup integration": /\b(?:signup|beta_signups|registration)\b/i,
+    "analytics integration": /\b(?:plausible|analytics)\b/i,
+  },
+  "unclass-claude-plugin": {
+    "plugin packaging": /\b(?:plugin|manifest|marketplace)\b/i,
+    "connector integration": /\b(?:mcp|connector|oauth)\b/i,
+    "skill implementation": /\b(?:skill\.md|skill (?:code|implementation|metadata))\b/i,
+  },
+  "unclass-teachers": {
+    "job processing": /\b(?:pg-boss|workers?|job queue|pipets)\b/i,
+    "web application": /\b(?:sveltekit|svelte|typescript|bun)\b/i,
+    "storage and infrastructure": /\b(?:postgres\w*|migrations?|docker|compose\.ya?ml)\b/i,
+    "service boundaries": /\b(?:mcp|network policy|api endpoints?)\b/i,
+  },
+  pete: {
+    "authorization": /\b(?:pundit|policies|authorization|permissions?)\b/i,
+    "background jobs": /\b(?:sidekiq|redis|jobs?)\b/i,
+    "Rails and database": /\b(?:rails|activerecord|postgres\w*|migrations?|database|chronomodel)\b/i,
+    "UI components": /\b(?:haml|stimulus|bootstrap|webpack)\b/i,
+    "localization": /\b(?:i18n|locales?|translations?|locali[sz]ation)\b/i,
+    "test suite": /\b(?:rspec|factorybot)\b/i,
+  },
   "pi-pets": {
     "host and container isolation": /\b(?:host|docker|containers?|workspaces?|isolation|sandbox)\b/i,
     "agent runtime": /\b(?:agents?|runtime|delegate|codemode|rpc)\b/i,
@@ -57,10 +91,19 @@ const topics = {
   },
 };
 
+// These workspaces also handle non-development tasks. No generic reflection or test-only match.
+const excluded: Partial<Record<Repo, RegExp>> = {
+  "unclass-claude-plugin": /\b(?:lessons?|courses?|worksheets?|exercises?|vocabulary|quiz(?:zes)?|students?|authoring|drafts?)\b/i,
+  "unclass-teachers": /\b(?:leads?|profiles?|contacts?|creators?|outreach|invitations?|research|exports?|emails?|prospects?|(?<!unclass-)teachers?)\b/i,
+};
+const engineering = /\b(?:fix\w*|debug\w*|refactor\w*|review\w*|implement\w*|code|build|lint|bug|schema|regression|unit tests?)\b/i;
+
 function memoryText(repo: Repo, text: string) {
   if (!text) return "";
   if (repo === "homelab") return text;
   const labels = Object.entries(topics[repo]).filter(([, pattern]) => pattern.test(text)).map(([label]) => label);
+  const blocked = excluded[repo];
+  if (blocked && (!labels.length || blocked.test(text) || !engineering.test(text))) return "";
   if (/\b(?:tests?|testing|regressions?|coverage)\b/i.test(text)) labels.push("testing");
   return labels.length ? `${repo} development topics: ${labels.join(", ")}.` : "";
 }
@@ -397,7 +440,9 @@ export default function (pi: ExtensionAPI, project: Project, thoughts = false) {
     if (branch) pi.appendEntry(marker, randomUUID());
     const split = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === marker);
     const suffix = split?.type === "custom" && typeof split.data === "string" ? `-${split.data}` : "";
-    live = session(project, `pi-${ctx.sessionManager.getSessionId()}${suffix}`, thoughts);
+    // Separate sibling recordings in the shared bank without splitting existing Unclass sessions.
+    const prefix = project.repo.startsWith("unclass-") ? `${project.repo}-pi` : "pi";
+    live = session(project, `${prefix}-${ctx.sessionManager.getSessionId()}${suffix}`, thoughts);
   }
   pi.on("session_start", (_, ctx) => { paused = false; start(ctx); });
   pi.on("session_tree", (_, ctx) => start(ctx, true));
@@ -438,7 +483,9 @@ export default function (pi: ExtensionAPI, project: Project, thoughts = false) {
     reflectionPrompt(prompt: string) {
       const raw = live && original(prompt.trim(), false);
       if (!raw || sensitive.test(raw)) return;
-      return memoryText(project.repo, raw) || `${project.repo} development decisions and constraints`;
+      const promptText = memoryText(project.repo, raw);
+      if (promptText) return promptText;
+      if (!excluded[project.repo]) return `${project.repo} development decisions and constraints`;
     },
     async rate(number: number, verdict: Verdict): Promise<RatingResult> {
       return live?.rate(number, verdict) ?? "unavailable";
