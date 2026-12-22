@@ -15,9 +15,13 @@ If Stow reports a conflict with the machine-local `skills/omarchy-app` symlink, 
 
 The trusted homelab `.pi/settings.json` loads `~/workspace/pi-agent-config/project-extensions/hindsight-thoughts/index.ts` alongside Hindsight Coding Agents. Do not install it as a global extension.
 
-In `~/.hindsight/coding-agent.json`, use the self-hosted loopback API, bank `homelab`, `optInOnly: true` and the exact project root in `optInPaths`. Set `retainSessions: false` and `autoInject: "none"` on the official client. It provides the native tools; the project extension records new chat text and delivers cited notes on the next model request. Do not paste secrets. Hindsight may send text to a paid provider.
+In `~/.hindsight/coding-agent.json`, use the self-hosted loopback API, bank `homelab`, `optInOnly: true` and the exact project root in `optInPaths`. Set `retainSessions: false` and `autoInject: "none"` on the official client. It provides the native tools; the project extension handles recording and proactive advice.
 
-Use `/thoughts` for counts, `/thoughts off` to pause recording and advice until reload or session change, and `/thoughts on` to start a new segment. `--no-session` skips these hooks. Test: `node --test project-extensions/hindsight-thoughts/thoughts.test.mjs`.
+- **Do not paste secrets.** Hindsight can send text to a paid provider. The pilot records matched original prompts, assistant text, selected tool names and outcomes, filtered project-relative edit/write paths and edit line counts. It skips unmatched inputs (including ambiguous queued templates), raw tool arguments, results and reasoning.
+- Cited advice arrives on the next model call. Verify document-only notes before relying on them. The agent can call `thought_feedback` with the note number and `used`, `known`, `all_clear` or `outdated`.
+- `/thoughts` shows session-segment counters. `/thoughts off` pauses until reload or session change; `/thoughts on` starts a new segment. `--no-session` skips recording and advice. Retries are bounded and in memory; outages, pausing and shutdown can lose pending writes.
+- Roll back by removing the project extension from homelab settings, restoring `retainSessions: true` and `autoInject: "reflect"`, and starting a fresh session to avoid replaying earlier text.
+- Test: `node --test project-extensions/hindsight-thoughts/thoughts.test.mjs`.
 
 ## Smart router
 
