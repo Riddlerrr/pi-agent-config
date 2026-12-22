@@ -2,29 +2,68 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import timers from "node:timers/promises";
 import { homedir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
-// Use the official client's local endpoint only when it has relinquished recording.
-function endpoint(ctx: ExtensionContext): string | undefined {
+const banks = { homelab: "homelab", unclass: "unclass", "pi-pets": "pi-stick" } as const;
+type Repo = keyof typeof banks;
+
+// The official adapter also matches ancestors and worktrees. Only accept exact, unambiguous roots.
+export function projectFor(cwd: string) {
   const env = process.env;
-  if (!ctx.sessionManager.getSessionFile() || ctx.sessionManager.getCwd() !== ctx.cwd ||
-      env.HINDSIGHT_DISABLE_HOOKS || env.HINDSIGHT_DISABLED || env.HINDSIGHT_RETAIN_SESSIONS) return;
+  if (env.HINDSIGHT_DISABLED || env.HINDSIGHT_RETAIN_SESSIONS) return;
   try {
     const path = env.HINDSIGHT_CONFIG || join(homedir(), ".hindsight", "coding-agent.json");
     const config = JSON.parse(readFileSync(path, "utf8"));
-    if (config.serverMode !== "self-hosted" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.apiUrl) ||
-        config.bankId !== "homelab" || config.disabled || config.optInOnly !== true ||
-        !Array.isArray(config.optInPaths) || !config.optInPaths.includes(ctx.cwd) ||
-        config.retainSessions !== false || config.harnesses?.pi || config.banks || config.paths) return;
-    return new URL(config.apiUrl).origin;
+    const repo = basename(cwd) as Repo;
+    if (!Object.hasOwn(banks, repo) || config.mapPathToBank?.[cwd] !== banks[repo] ||
+        Object.keys(config.mapPathToBank).some(root => resolve(root) !== root) ||
+        config.serverMode !== "self-hosted" || !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.apiUrl) ||
+        config.disabled || config.optInOnly !== true || config.resolveWorktrees !== false ||
+        config.optInPaths?.length || config.manageBankConfig !== false ||
+        config.retainSessions !== false || config.retainActions !== false ||
+        config.autoSeed !== false || config.gitIngest !== "none" || config.codebaseSurvey !== false ||
+        config.harnesses?.pi || config.banks || config.paths) return;
+    return { cwd, repo, bank: banks[repo], api: new URL(config.apiUrl).origin };
   } catch {
     return;
   }
 }
+type Project = NonNullable<ReturnType<typeof projectFor>>;
 
 // Skip suspect messages entirely. This is not a substitute for keeping secrets out of chat.
 const sensitive = /-----BEGIN [\w ]*PRIVATE KEY-----|\bbearer\s+\S+|(?:password|passwd|secret|token|api[_-]?key)["']?\s*[:=]\s*\S+|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{12,}|:\/\/[^\s/]+:[^\s/]+@/i;
+
+// Product projects send Hindsight only fixed topics, never chat excerpts or file names.
+const topics = {
+  unclass: {
+    "school tenancy": /\b(?:tenants?|tenancy|schools?|current_school)\b/i,
+    "host routing": /\b(?:hosts?|subdomains?|routes?|routing)\b/i,
+    "access control": /\b(?:auth\w*|permissions?|signed|sessions?|login)\b/i,
+    "live classrooms": /\b(?:classrooms?|live|exercise_states)\b/i,
+    "course and lesson structure": /\b(?:courses?|lessons?|lessoncopy|sections?|exercises?)\b/i,
+    "dictionary": /\bdictionar\w+/i,
+    "localization": /\b(?:i18n|locales?|translations?|locali[sz]ation)\b/i,
+    "Rails and database": /\b(?:rails|activerecord|postgres\w*|migrations?|database)\b/i,
+    "UI components": /\b(?:turbo|phlex|stimulus|tailwind|components?|accessibility)\b/i,
+  },
+  "pi-pets": {
+    "host and container isolation": /\b(?:host|docker|containers?|workspaces?|isolation|sandbox)\b/i,
+    "agent runtime": /\b(?:agents?|runtime|delegate|codemode|rpc)\b/i,
+    "tasks and actions": /\b(?:tasks?|actions?|runs?|hooks?)\b/i,
+    "concurrency": /\b(?:locks?|flock|concurren\w*|parallel|race)\b/i,
+    "credential handling": /\b(?:credentials?|auth\w*|secrets?|tokens?)\b/i,
+    "CLI and packaging": /\b(?:cli|pipets|npm|bun|node|releases?|install\w*|packag\w*)\b/i,
+  },
+};
+
+function memoryText(repo: Repo, text: string) {
+  if (!text) return "";
+  if (repo === "homelab") return text;
+  const labels = Object.entries(topics[repo]).filter(([, pattern]) => pattern.test(text)).map(([label]) => label);
+  if (/\b(?:tests?|testing|regressions?|coverage)\b/i.test(text)) labels.push("testing");
+  return labels.length ? `${repo} development topics: ${labels.join(", ")}.` : "";
+}
 
 const thoughtQuery = "For homelab infrastructure and coding work, recall relevant decisions and their rationale. " +
   "Include exact values, conditions, exceptions, safety and rollback requirements. Distinguish decisions from " +
@@ -45,8 +84,12 @@ type Verdict = "used" | "known" | "all_clear" | "outdated";
 type Rating = { number: number; verdict: Verdict; status: "pending" | "confirmed" | "failed" };
 type RatingResult = Rating["status"] | "unavailable" | "conflict" | "full";
 
-function session(api: string, id: string, cwd: string, thoughts: boolean) {
-  const url = `${api}/v1/default/banks/homelab/sessions/${encodeURIComponent(id)}`;
+function session({ api, bank, repo, cwd }: Project, id: string, thoughts: boolean) {
+  const url = `${api}/v1/default/banks/${bank}/sessions/${encodeURIComponent(id)}`;
+  const settings = {
+    thoughts, document: true, index_tool_output: false,
+    tags: ["source:chat", "harness:pi", `repo:${repo}`], metadata: { harness: "pi", repo },
+  };
   const controller = new AbortController();
   let queue = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -142,8 +185,9 @@ function session(api: string, id: string, cwd: string, thoughts: boolean) {
     queue = queue.then(async () => {
       if (controller.signal.aborted) return;
       // A tool append may be the first successful write to a previously enabled session.
-      const options = thoughts ? { acked_thought: ack } : { session: { thoughts: false } };
-      const result = await send(JSON.stringify({ ...options, ...payload }));
+      const result = await send(JSON.stringify({
+        session: payload ? settings : undefined, acked_thought: thoughts ? ack : undefined, ...payload,
+      }));
       if (controller.signal.aborted) return;
       if (!rating) saved += payload?.messages.length ?? 0;
       if (!thoughts || !recording || ids !== requestIds) return;
@@ -200,7 +244,7 @@ function session(api: string, id: string, cwd: string, thoughts: boolean) {
       const { toolName: name, isError } = event;
       if (!["read", "edit", "write", "bash", "grep", "find", "ls", "codemode"].includes(name)) return;
       let state;
-      if (!isError && (name === "edit" || name === "write")) {
+      if (repo === "homelab" && !isError && (name === "edit" || name === "write")) {
         const path = projectFile(cwd, event.input.path);
         if (path && (files.has(path) || files.size < 100)) {
           const file = files.get(path) ?? { path, added: 0, removed: 0 };
@@ -233,6 +277,11 @@ function session(api: string, id: string, cwd: string, thoughts: boolean) {
       }
       inFlight = [];
       if (stopReason === "aborted" || stopReason === "error") return;
+      if (sensitive.test(content)) {
+        recording = false;
+        content = "";
+      }
+      content = memoryText(repo, content);
       if (role === "user") {
         requestIds = new Set();
         for (const seq of pending.keys()) filtered.add(seq);
@@ -243,7 +292,6 @@ function session(api: string, id: string, cwd: string, thoughts: boolean) {
         active.clear();
       }
       const done = role === "assistant" && stopReason !== "toolUse";
-      if (sensitive.test(content)) recording = false;
       if (!recording || (!content && !done)) {
         if (confirmed) post(); // No safe assistant append to carry the acknowledgement.
         return;
@@ -251,8 +299,6 @@ function session(api: string, id: string, cwd: string, thoughts: boolean) {
       const key = createHash("sha256").update(JSON.stringify([role, timestamp, content])).digest("hex");
       pollUntil = Date.now() + 30_000;
       post({
-        session: { thoughts, document: true, index_tool_output: false,
-          tags: ["source:chat", "harness:pi"], metadata: { harness: "pi" } },
         ...(thoughts && role === "user" ? { state: { thought_query: thoughtQuery, files: [] } } : {}),
         messages: content ? [{ id: key, role, content, timestamp: new Date(timestamp).toISOString() }] : [],
         turn_end: done,
@@ -310,7 +356,7 @@ function session(api: string, id: string, cwd: string, thoughts: boolean) {
   };
 }
 
-export default function (pi: ExtensionAPI, thoughts = false) {
+export default function (pi: ExtensionAPI, project: Project, thoughts = false) {
   let live: ReturnType<typeof session> | undefined;
   let paused = false;
   const inputs: { raw: string; expanded?: string }[] = [];
@@ -344,14 +390,14 @@ export default function (pi: ExtensionAPI, thoughts = false) {
     inputs.length = 0;
     void live?.close();
     live = undefined;
-    const api = !paused && endpoint(ctx);
-    if (!api) return;
+    if (paused || process.env.HINDSIGHT_DISABLE_HOOKS || ctx.cwd !== project.cwd || ctx.sessionManager.getCwd() !== project.cwd ||
+        !ctx.sessionManager.getSessionFile()) return;
     // /tree can change branches without changing the Pi session ID. Keep the split across reloads.
     const marker = "hindsight-branch";
     if (branch) pi.appendEntry(marker, randomUUID());
     const split = ctx.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === marker);
     const suffix = split?.type === "custom" && typeof split.data === "string" ? `-${split.data}` : "";
-    live = session(api, `pi-${ctx.sessionManager.getSessionId()}${suffix}`, ctx.cwd, thoughts);
+    live = session(project, `pi-${ctx.sessionManager.getSessionId()}${suffix}`, thoughts);
   }
   pi.on("session_start", (_, ctx) => { paused = false; start(ctx); });
   pi.on("session_tree", (_, ctx) => start(ctx, true));
@@ -385,13 +431,14 @@ export default function (pi: ExtensionAPI, thoughts = false) {
         paused = args.trim() === "off";
         if (paused || !live) start(ctx, true);
       }
-      ctx.ui.notify(`Hindsight recording: ${live ? live.status() : "off"}`, "info");
+      ctx.ui.notify(`Hindsight recording (${project.repo} → ${project.bank}): ${live ? live.status() : "off"}`, "info");
     },
   });
   return {
     reflectionPrompt(prompt: string) {
       const raw = live && original(prompt.trim(), false);
-      return raw && !sensitive.test(raw) ? raw : undefined;
+      if (!raw || sensitive.test(raw)) return;
+      return memoryText(project.repo, raw) || `${project.repo} development decisions and constraints`;
     },
     async rate(number: number, verdict: Verdict): Promise<RatingResult> {
       return live?.rate(number, verdict) ?? "unavailable";

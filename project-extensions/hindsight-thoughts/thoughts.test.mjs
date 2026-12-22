@@ -4,20 +4,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import register from "./pilot.ts";
+import register, { projectFor } from "./pilot.ts";
 
 const note = { seq: 1, number: 51, text: "Use green", source: { document_id: "release", quote: "Green first" } };
 const reply = (thoughts = [], checking = false) => Response.json({ thoughts, checking });
 
-function pilot(t, respond = () => reply(), overrides = {}, lookup, thoughts = true) {
-  const dir = mkdtempSync(join(tmpdir(), "thoughts-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const path = join(dir, "config.json");
+function project(t, repo, bank, overrides = {}) {
+  const root = mkdtempSync(join(tmpdir(), "thoughts-"));
+  const dir = join(root, repo);
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const path = join(root, "config.json");
   t.mock.property(process, "env", { HINDSIGHT_CONFIG: path });
   writeFileSync(path, JSON.stringify({
-    apiUrl: "http://127.0.0.1:8888", serverMode: "self-hosted", bankId: "homelab",
-    optInOnly: true, optInPaths: [dir], retainSessions: false, ...overrides,
+    apiUrl: "http://127.0.0.1:8888", serverMode: "self-hosted",
+    optInOnly: true, mapPathToBank: { [dir]: bank }, resolveWorktrees: false,
+    autoSeed: false, gitIngest: "none", codebaseSurvey: false, manageBankConfig: false,
+    retainSessions: false, retainActions: false, ...overrides,
   }));
+  return projectFor(dir);
+}
+
+function pilot(t, respond = () => reply(), { repo = "homelab", bank = "homelab" } = {}, lookup, thoughts = true) {
+  const route = project(t, repo, bank);
+  const dir = route.cwd;
   const requests = [], entries = [], hooks = {}, notices = [];
   const origins = [{ seq: 1, number: 51, from_seq: 1, turn_seq: 1 }];
   const turns = [];
@@ -42,7 +51,7 @@ function pilot(t, respond = () => reply(), overrides = {}, lookup, thoughts = tr
     on: (name, handler) => { hooks[name] = handler; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
     registerCommand: (name, command) => { hooks[name] = command.handler; },
-  }, thoughts);
+  }, route, thoughts);
   const ctx = {
     cwd: dir, hasUI: true, ui: { notify: text => notices.push(text) },
     sessionManager: { getSessionId: () => "test", getCwd: () => dir, getSessionFile: () => "test.jsonl", getBranch: () => entries },
@@ -106,12 +115,53 @@ test("reflection only sees matched, safe original input without consuming record
   assert.equal(reflectionPrompt("ephemeral"), undefined);
 });
 
-for (const config of [{ retainSessions: true }, { optInPaths: [] }, { apiUrl: "https://example.test" }, { disabled: true }]) {
-  test(`inert for ${JSON.stringify(config)}`, async t => {
-    const { say, requests } = pilot(t, undefined, config);
-    say("user", "Not for storage");
+for (const config of [{ retainSessions: true }, { mapPathToBank: {} }, { apiUrl: "https://example.test" },
+  { disabled: true }, { paths: {} }, { banks: {} }, { resolveWorktrees: true }, { autoSeed: true }]) {
+  test(`inert for ${JSON.stringify(config)}`, t => {
+    assert.equal(project(t, "homelab", "homelab", config), undefined);
+  });
+}
+
+for (const [repo, bank] of [["unclass", "homelab"], ["pi-pets", "pi-pets"], ["pete", "OPEN"], ["unclass-storefront", "unclass"]]) {
+  test(`reject unsupported mapping ${repo} to ${bank}`, t => assert.equal(project(t, repo, bank), undefined));
+}
+
+for (const [repo, bank, topic, label] of [
+  ["unclass", "unclass", "tenant", "school tenancy"],
+  ["pi-pets", "pi-stick", "docker", "host and container isolation"],
+]) {
+  test(`${repo} sends only project labels and safe outcomes to ${bank}`, async t => {
+    const { hooks, ctx, requests, reflectionPrompt, say } = pilot(t, undefined, { repo, bank }, undefined, false);
+    const raw = `Review ${topic} private@example.org https://example.org/PRIVATE`;
+    hooks.input({ text: raw });
+    assert.equal(reflectionPrompt(raw), `${repo} development topics: ${label}.`);
+    hooks.input({ text: "PRIVATE" });
+    assert.equal(reflectionPrompt("PRIVATE"), `${repo} development decisions and constraints`);
+    hooks.input({ text: `${topic} token=PRIVATE` });
+    assert.equal(reflectionPrompt(`${topic} token=PRIVATE`), undefined);
+    hooks.message_end({ message: { role: "user", content: raw, timestamp: 123 } });
+    hooks.tool_call({ toolCallId: "PRIVATE" });
+    hooks.tool_result({ toolName: "edit", toolCallId: "PRIVATE", input: { path: "PRIVATE.ts" }, isError: false });
+    say("assistant", `PRIVATE ${topic} result`);
     await tick();
-    assert.equal(requests.length, 0);
+    assert.equal(requests.length, 3);
+    for (const { url, body } of requests) {
+      assert.equal(new URL(url).pathname, `/v1/default/banks/${bank}/sessions/pi-test`);
+      assert.equal(body.session.thoughts, false);
+      assert.doesNotMatch(JSON.stringify(body), /PRIVATE|example|https/);
+      assert.ok(body.session.tags.includes(`repo:${repo}`));
+    }
+    assert.equal(requests[2].body.messages[0].content, `${repo} development topics: ${label}.`);
+    assert.equal(projectFor(join(ctx.cwd, "subdir")), undefined);
+    say("user", "PRIVATE");
+    say("assistant", topic);
+    say("user", `${topic} token=PRIVATE`);
+    say("assistant", topic);
+    ctx.sessionManager.getCwd = () => "/different";
+    hooks.session_start({}, ctx);
+    say("user", raw);
+    await tick();
+    assert.equal(requests.length, 3);
   });
 }
 
