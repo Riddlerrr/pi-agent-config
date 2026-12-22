@@ -93,10 +93,11 @@ test("polls in background, delivers a cited advisory once and only then acknowle
 });
 
 test("slow writes are ordered, retry with the same ID, and an outage doesn't block Pi", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const slow = Promise.withResolvers();
   const { say, requests, context, hooks, ctx, notices } = pilot(t, n => {
     if (n === 1) return slow.promise;
-    if (n === 2) throw Error("offline");
+    if (n === 2) return new Response(null, { status: 503 });
     return reply([note]);
   });
   assert.equal(say("user", "First"), undefined);
@@ -106,11 +107,31 @@ test("slow writes are ordered, retry with the same ID, and an outage doesn't blo
   assert.equal(context(), undefined);
   slow.reject(Error("lost reply"));
   await tick();
+  assert.equal(requests.length, 1);
+  for (const delay of [250, 1000]) {
+    t.mock.timers.tick(delay);
+    await tick();
+  }
   assert.deepEqual(requests[0].body, requests[1].body);
-  assert.equal(requests[2].body.messages[0].content, "Second");
+  assert.deepEqual(requests[1].body, requests[2].body);
+  assert.equal(requests[3].body.messages[0].content, "Second");
   await hooks.thoughts("", ctx);
-  assert.match(notices.at(-1), /1 request failures/);
+  assert.match(notices.at(-1), /2 messages saved, 0 pending requests, .*0 request failures/);
   assert(context());
+});
+
+test("rejects permanent errors without retry and cancels pending backoff on pause", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { say, hooks, ctx, requests, notices } = pilot(t, n => new Response(null, { status: n === 1 ? 400 : 429 }));
+  say("user", "Invalid");
+  say("user", "Busy");
+  await tick();
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /0 messages saved, 1 pending requests, .*1 request failures/);
+  await hooks.thoughts("off", ctx);
+  t.mock.timers.tick(10000);
+  await tick();
+  assert.equal(requests.length, 2);
 });
 
 test("off, tree changes and session shutdown isolate in-flight responses", async t => {
