@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import register from "./index.ts";
+import register from "./pilot.ts";
 
 const note = { seq: 1, number: 51, text: "Use green", source: { document_id: "release", quote: "Green first" } };
 const reply = (thoughts = [], checking = false) => Response.json({ thoughts, checking });
@@ -23,7 +23,8 @@ function pilot(t, respond = () => reply(), overrides = {}) {
     requests.push({ url, body: JSON.parse(opts.body), signal: opts.signal, redirect: opts.redirect });
     return respond(requests.length);
   });
-  register({
+  const rate = register({
+    getActiveTools: () => ["thought_feedback"],
     getCommands: () => [{ source: "prompt", name: "review" }],
     on: (name, handler) => { hooks[name] = handler; },
     appendEntry: (customType, data) => entries.push({ type: "custom", customType, data }),
@@ -43,7 +44,7 @@ function pilot(t, respond = () => reply(), overrides = {}) {
     return hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
   };
   const context = () => hooks.context({ messages: [{ role: "user", content: "Next" }] }, ctx);
-  return { requests, hooks, say, context, ctx, notices };
+  return { requests, hooks, rate, say, context, ctx, notices };
 }
 
 for (const config of [{ retainSessions: true }, { optInPaths: [] }, { apiUrl: "https://example.test" }, { disabled: true }]) {
@@ -164,6 +165,26 @@ test("preserves bank numbers, downgrades document-only advice and counts filtere
   assert.equal(requests[1].body.acked_thought, 1);
   await hooks.thoughts("", ctx);
   assert.match(notices.at(-1), /3 received, 1 delivered, 2 filtered/);
+});
+
+test("rates only delivered bank numbers once, without resending the advisory", async t => {
+  const { say, requests, rate, context, hooks, ctx, notices } = pilot(t, () => reply([note]));
+  say("user", "Check");
+  await tick();
+  assert.equal(rate(51, "used"), false);
+  assert.match(context().messages.at(-1).content, /thought_feedback/);
+  assert.equal(rate(1, "known"), false);
+  assert.equal(rate(51, "unknown"), false);
+  assert.equal(rate(51, "known"), true);
+  assert.equal(rate(51, "used"), false);
+  await tick();
+  assert.deepEqual(requests[2].body.messages, [
+    { id: "feedback:51", role: "assistant", content: "Hindsight thought #51 — checked; already had it: known." },
+  ]);
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /1 known/);
+  await hooks.thoughts("off", ctx);
+  assert.equal(rate(51, "used"), false);
 });
 
 test("slow writes are ordered, retry with the same ID, and an outage doesn't block Pi", async t => {
