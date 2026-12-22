@@ -55,6 +55,7 @@ function session(api: string, id: string, cwd: string) {
   let saved = 0;
   let queued = 0;
   let recording = false;
+  let requestIds = new Set<string>();
   const active = new Set<string>();
   const files = new Map<string, { path: string; added: number; removed: number }>();
   const unrated = new Set<number>();
@@ -84,8 +85,28 @@ function session(api: string, id: string, cwd: string) {
     throw Error("Session request failed");
   }
 
+  async function lookup(path: string, signal: AbortSignal) {
+    const response = await fetch(url + path, { redirect: "error", signal });
+    if (response.ok) return response.json();
+    await response.body?.cancel();
+    throw Error("Session lookup failed");
+  }
+
+  // Append replies omit turn IDs. Check the entire originating span, including multi-step work.
+  type Origin = { seq: number; number: number; from_seq: number; turn_seq: number };
+  async function belongsTo(ids: Set<string>, origin: Origin | undefined, signal: AbortSignal) {
+    if (!origin || ids !== requestIds) return false;
+    const { from_seq: first, turn_seq: last } = origin;
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first ||
+        last - first >= ids.size) return false;
+    const { items, more } = await lookup(`/turns?from_seq=${first}&to_seq=${last}&limit=1000`, signal);
+    return !more && Array.isArray(items) && items.length === last - first + 1 &&
+      items.every((turn, i) => turn.seq === first + i && ids.has(turn.id));
+  }
+
   // One ordered stream for appends, polls and acknowledgements, even during parallel tool runs.
-  function post(payload?: { messages: object[]; [key: string]: unknown }) {
+  function post(payload?: { messages: { id: string; role: string; [key: string]: unknown }[]; [key: string]: unknown }) {
+    const ids = requestIds;
     clearTimeout(timer);
     if (queued >= 128) {
       failures++;
@@ -97,6 +118,12 @@ function session(api: string, id: string, cwd: string) {
       const result = await send(JSON.stringify({ ...payload, acked_thought: ack }));
       if (controller.signal.aborted) return;
       saved += payload?.messages.length ?? 0;
+      if (!recording || ids !== requestIds) return;
+      const messages = payload?.messages ?? [];
+      if (!ids.size && messages[0]?.role !== "user") return;
+      for (const message of messages) ids.add(message.id);
+      let origins: Origin[] | undefined;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(1500)]);
       for (const note of result.thoughts) {
         const source = note?.source;
         if (!Number.isSafeInteger(note?.seq) || note.seq <= ack || pending.has(note.seq) || filtered.has(note.seq)) continue;
@@ -104,6 +131,21 @@ function session(api: string, id: string, cwd: string) {
             typeof note.text !== "string" || !note.text.trim() ||
             typeof source?.document_id !== "string" || !source.document_id.trim() ||
             sensitive.test(JSON.stringify(note))) {
+          filtered.add(note.seq);
+          continue;
+        }
+        let matches;
+        try {
+          origins ??= (await lookup("", signal)).thoughts;
+          const origin = origins?.find(o => o.seq === note.seq && o.number === note.number);
+          matches = await belongsTo(ids, origin, signal);
+        } catch {
+          if (controller.signal.aborted || ids !== requestIds) return;
+          failures++;
+          break; // Leave unverified notes for the next append or poll.
+        }
+        if (controller.signal.aborted || ids !== requestIds) return;
+        if (!matches) {
           filtered.add(note.seq);
           continue;
         }
@@ -150,6 +192,10 @@ function session(api: string, id: string, cwd: string) {
     },
     append(role: "user" | "assistant", content: string, timestamp: number, done: boolean) {
       if (role === "user") {
+        requestIds = new Set();
+        for (const seq of pending.keys()) filtered.add(seq);
+        pending.clear();
+        clearTimeout(timer);
         recording = Boolean(content);
         files.clear();
         active.clear();

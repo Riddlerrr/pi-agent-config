@@ -9,7 +9,7 @@ import register from "./pilot.ts";
 const note = { seq: 1, number: 51, text: "Use green", source: { document_id: "release", quote: "Green first" } };
 const reply = (thoughts = [], checking = false) => Response.json({ thoughts, checking });
 
-function pilot(t, respond = () => reply(), overrides = {}) {
+function pilot(t, respond = () => reply(), overrides = {}, lookup) {
   const dir = mkdtempSync(join(tmpdir(), "thoughts-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "config.json");
@@ -19,8 +19,21 @@ function pilot(t, respond = () => reply(), overrides = {}) {
     optInOnly: true, optInPaths: [dir], retainSessions: false, ...overrides,
   }));
   const requests = [], entries = [], hooks = {}, notices = [];
+  const origins = [{ seq: 1, number: 51, from_seq: 1, turn_seq: 1 }];
+  const turns = [];
   t.mock.method(globalThis, "fetch", async (url, opts) => {
-    requests.push({ url, body: JSON.parse(opts.body), signal: opts.signal, redirect: opts.redirect });
+    if (!opts.body) {
+      assert.equal(opts.redirect, "error");
+      const { pathname, searchParams } = new URL(url);
+      if (!pathname.endsWith("/turns")) return lookup ? lookup() : Response.json({ thoughts: origins });
+      const first = Number(searchParams.get("from_seq")), last = Number(searchParams.get("to_seq"));
+      return Response.json({ items: turns.filter(t => t.seq >= first && t.seq <= last), more: false });
+    }
+    const body = JSON.parse(opts.body);
+    for (const { id, role } of body.messages ?? []) {
+      if (!turns.some(t => t.id === id)) turns.push({ id, role, seq: turns.length + 1 });
+    }
+    requests.push({ url, body, signal: opts.signal, redirect: opts.redirect });
     return respond(requests.length);
   });
   const rate = register({
@@ -44,7 +57,7 @@ function pilot(t, respond = () => reply(), overrides = {}) {
     return hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
   };
   const context = () => hooks.context({ messages: [{ role: "user", content: "Next" }] }, ctx);
-  return { requests, hooks, rate, say, context, ctx, notices };
+  return { requests, hooks, rate, say, context, ctx, notices, origins };
 }
 
 for (const config of [{ retainSessions: true }, { optInPaths: [] }, { apiUrl: "https://example.test" }, { disabled: true }]) {
@@ -147,6 +160,70 @@ test("polls in background, delivers a cited advisory once and only then acknowle
   await tick();
   assert.equal(requests[2].body.acked_thought, 1);
   assert.equal(context(), undefined);
+});
+
+test("a delivered user message drops pending advice before the next append", async t => {
+  const { say, context, requests } = pilot(t, n => n === 1 ? reply([note]) : reply());
+  say("user", "Deploy");
+  await tick();
+  say("user", "Sort fruit");
+  assert.equal(context(), undefined);
+  await tick();
+  assert.equal(requests[1].body.acked_thought, 0);
+});
+
+for (const stage of ["append", "lookup"]) {
+  test(`a new user request supersedes an in-flight ${stage}`, async t => {
+    const slow = Promise.withResolvers();
+    const { say, context } = pilot(t, n => n > 1 ? reply() : stage === "append" ? slow.promise : reply([note]),
+      {}, () => slow.promise);
+    say("user", "Deploy");
+    await tick();
+    say("user", "Sort fruit");
+    slow.resolve(stage === "append" ? reply([note]) :
+      Response.json({ thoughts: [{ seq: 1, number: 51, from_seq: 1, turn_seq: 1 }] }));
+    await tick();
+    assert.equal(context(), undefined);
+  });
+}
+
+test("filters server replays but keeps the new request's own work advice", async t => {
+  const fresh = { ...note, seq: 2, number: 52, text: "Check collation" };
+  const { say, hooks, ctx, context, origins } = pilot(t, n => n === 3 ? reply([note, fresh]) : reply());
+  origins.push({ seq: 2, number: 52, from_seq: 3, turn_seq: 4 });
+  say("user", "Deploy");
+  await tick();
+  say("user", "Sort fruit");
+  hooks.tool_call({ toolCallId: "read" }, ctx);
+  hooks.tool_result({ toolName: "read", toolCallId: "read", isError: false }, ctx);
+  await tick();
+  hooks.input({ text: "Queued follow-up" }, ctx);
+  const advice = context().messages.at(-1).content;
+  assert.match(advice, /Check collation/);
+  assert.doesNotMatch(advice, /Use green/);
+});
+
+test("skips advice when the server no longer has the originating turn", async t => {
+  const { say, context, origins } = pilot(t, () => reply([note]));
+  origins[0].from_seq = origins[0].turn_seq = 7;
+  say("user", "Deploy");
+  await tick();
+  assert.equal(context(), undefined);
+});
+
+test("metadata failures do not deliver or acknowledge advice and polling can recover", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let unavailable = true;
+  const { say, context, requests, origins } = pilot(t, n => reply([note], n === 1), {},
+    () => unavailable ? new Response(null, { status: 503 }) : Response.json({ thoughts: origins }));
+  say("user", "Deploy");
+  await tick();
+  assert.equal(context(), undefined);
+  unavailable = false;
+  t.mock.timers.tick(1000);
+  await tick();
+  assert.equal(requests[1].body.acked_thought, 0);
+  assert.match(context().messages.at(-1).content, /Use green/);
 });
 
 test("preserves bank numbers, downgrades document-only advice and counts filtered notes once", async t => {
