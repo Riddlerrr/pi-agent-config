@@ -19,7 +19,7 @@ export default async function (pi: ExtensionAPI) {
   const project = projectFor(process.cwd());
   if (!project) return;
   const thoughts = project.repo === "homelab" && process.env.PI_HINDSIGHT_THOUGHTS === "1";
-  const { rate, reflectionPrompt } = register(pi, project, thoughts);
+  const { rate, reflectionPrompt, beforeInjection } = register(pi, project, thoughts);
 
   // The official adapter otherwise reflects expanded skills/templates, even for ephemeral sessions.
   const path = join(homedir(), ".local/share/homelab-pi-hindsight/.hindsight/coding-agents/dist/pi.js");
@@ -30,10 +30,15 @@ export default async function (pi: ExtensionAPI) {
       if (ctx.cwd === project.cwd) await handler(event, scopedContext(ctx));
     });
     if (name !== "before_agent_start") return Reflect.apply(pi.on, pi, [name, handler]);
-    return pi.on(name, (event, ctx) => {
+    return pi.on(name, async (event, ctx) => {
       if (ctx.cwd !== project.cwd || event.messageType !== "user") return;
       const prompt = reflectionPrompt(event.prompt);
-      if (prompt) return handler({ ...event, prompt }, scopedContext(ctx));
+      if (!prompt) return;
+      const scoped = scopedContext(ctx);
+      const finish = beforeInjection(scoped.sessionManager.getSessionId());
+      const result = await handler({ ...event, prompt }, scoped);
+      finish?.();
+      return result;
     });
   };
   await official(client);

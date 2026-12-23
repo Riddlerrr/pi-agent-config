@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -24,8 +24,8 @@ function project(t, repo, bank, overrides = {}) {
   return projectFor(dir);
 }
 
-function pilot(t, respond = () => reply(), { repo = "homelab", bank = "homelab" } = {}, lookup, thoughts = true) {
-  const route = project(t, repo, bank);
+function pilot(t, respond = () => reply(), { repo = "homelab", bank = "homelab" } = {}, lookup, thoughts = true, config = {}) {
+  const route = project(t, repo, bank, { autoInject: "recall", pageRefreshEveryTurns: 5, ...config });
   const dir = route.cwd;
   const requests = [], entries = [], hooks = {}, notices = [];
   const origins = [{ seq: 1, number: 51, from_seq: 1, turn_seq: 1 }];
@@ -45,7 +45,7 @@ function pilot(t, respond = () => reply(), { repo = "homelab", bank = "homelab" 
     requests.push({ url, body, signal: opts.signal, redirect: opts.redirect });
     return respond(requests.length);
   });
-  const { rate, reflectionPrompt } = register({
+  const { rate, reflectionPrompt, beforeInjection } = register({
     getActiveTools: () => ["thought_feedback"],
     getCommands: () => [{ source: "prompt", name: "review" }],
     on: (name, handler) => { hooks[name] = handler; },
@@ -66,8 +66,92 @@ function pilot(t, respond = () => reply(), { repo = "homelab", bank = "homelab" 
     return hooks.message_end({ message: { role, content, timestamp: 123, stopReason } }, ctx);
   };
   const context = () => hooks.context({ messages: [{ role: "user", content: "Next" }] }, ctx);
-  return { requests, hooks, rate, say, context, ctx, notices, origins, reflectionPrompt };
+  return { requests, hooks, rate, say, context, ctx, notices, origins, reflectionPrompt, beforeInjection };
 }
+
+test("status uses only the scoped injection's metrics, not prompts, unrelated sessions or roster refreshes", async t => {
+  const { ctx, hooks, beforeInjection, notices } = pilot(t, undefined, {}, undefined, false);
+  const path = process.env.HINDSIGHT_DIAG_FILE = process.env.HINDSIGHT_CONFIG + ".jsonl";
+  const end = { event: "inject_ok", session: "ours" };
+  function inject(...rows) {
+    const finish = beforeInjection("ours");
+    for (const row of rows) appendFileSync(path, JSON.stringify({ harness: "pi", ...row }) + "\n");
+    finish();
+  }
+  inject({ event: "inject_recall", ms: 1587, count: 8, query: "PRIVATE" }, end);
+  inject({ event: "pages_ok", ms: 3 }, end);
+  const unrelated = { event: "reflect_ok", ms: 77, answer: "PRIVATE" };
+  inject(unrelated, { ...end, session: "other" });
+  inject(unrelated, { ...end, session: "other" }, { event: "inject_pages", ms: 88 }, end);
+  inject({ event: "reflect_failed", ms: 44, bank: "pi-stick" }, end);
+  const finish = beforeInjection("ours");
+  appendFileSync(path, "broken row\n");
+  finish();
+  await hooks.thoughts("", ctx);
+  const status = notices.at(-1);
+  assert.match(status, /homelab → homelab/);
+  assert.match(status, /Automatic retrieval: recall · page reminders every 5 turns/);
+  assert.match(status, /Last retrieval: recall ok · 1587 ms/);
+  assert.match(status, /Recording \(filtered conversation\)/);
+  assert.match(status, /Reflections: 0 ok, 0 empty, 0 timed out, 0 failed/);
+  assert.doesNotMatch(status, /PRIVATE/);
+});
+
+test("automatic fallback and manual tool errors are counted without displaying their data", async t => {
+  const { hooks, ctx, notices, beforeInjection } = pilot(t, undefined, {}, undefined, false, { autoInject: "reflect" });
+  const path = process.env.HINDSIGHT_DIAG_FILE = process.env.HINDSIGHT_CONFIG + ".jsonl";
+  const finish = beforeInjection("ours");
+  for (const row of [
+    { event: "reflect_failed", ms: 15001, bank: "homelab", error: "reflect timed out after 15000ms", query: "PRIVATE" },
+    { event: "reflect_fallback_pages", count: 0 },
+    { event: "reflect_fallback_observations", count: 5 },
+    { event: "inject_ok", session: "ours" },
+  ]) appendFileSync(path, JSON.stringify({ harness: "pi", ...row }) + "\n");
+  finish();
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /reflect timeout · 15001 ms → recall/);
+  const call = { toolName: "hindsight_reflect", toolCallId: "reflect1" };
+  for (const value of ["PRIVATE", { answer: "PRIVATE" }, "", { error: "PRIVATE" }, { error: "reflect timed out after 100ms" }]) {
+    hooks.tool_execution_start(call);
+    hooks.tool_execution_end({ ...call, durationMs: 100, isError: false,
+      result: { content: [{ type: "text", text: JSON.stringify(value) }] } });
+  }
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /manual reflect timeout · 100 ms/);
+  assert.match(notices.at(-1), /2 ok, 1 empty, 2 timed out, 1 failed, 1 fallback/);
+  assert.doesNotMatch(notices.join(""), /PRIVATE/);
+});
+
+test("status checks only a fixed local classifier prompt and discards late results after a branch change", async t => {
+  const { hooks, ctx, notices, say, requests } = pilot(t, undefined, { repo: "unclass", bank: "unclass" }, undefined, false);
+  say("user", "Fix PRIVATE school routing");
+  const calls = [];
+  let outcome = async () => ({ stopReason: "stop", answers: { lane: { type: "choice", choice: "fast" } } });
+  ctx.modelRegistry = {
+    findOfType: () => ({ baseUrl: "https://decide.test/v1", api: "typesafe-system-one" }),
+    classify: (_, data, opts) => { calls.push({ data, opts }); return outcome(); },
+  };
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /Recording \(topics only\)/);
+  assert.match(notices.at(-1), /hs-decide-1-flash: available/);
+  assert.deepEqual(calls[0].data.state, { prompt: "Translate this sentence to French." });
+  assert.equal(calls[0].opts.maxRetries, 0);
+  outcome = async () => { throw Error("PRIVATE"); };
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /hs-decide-1-flash: unavailable/);
+  assert.doesNotMatch(JSON.stringify({ notices, requests, calls }), /PRIVATE/);
+  outcome = async () => { hooks.session_tree({}, ctx); };
+  await hooks.thoughts("", ctx);
+  assert.equal(notices.length, 2);
+  await hooks.thoughts("off", ctx);
+  await hooks.thoughts("", ctx);
+  assert.match(notices.at(-1), /Recording: off/);
+  await hooks.thoughts("on", ctx);
+  ctx.sessionManager.getSessionFile = () => undefined;
+  hooks.session_start({}, ctx);
+  await hooks.thoughts("", ctx);
+  assert.equal(calls.length, 3);
+});
 
 test("recording without Thoughts ignores even replayed advice and never polls", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

@@ -20,7 +20,7 @@ const rules: [RegExp, keyof typeof lanes, string][] = [
   [/\b(?:analy[sz](?:e|ing)|analysis of|assess|scope)\b[^.!?\n]*\b(?:features?|requirements?|implement(?:ation)?)\b/i, "deep", "pre-implementation analysis"],
 ];
 
-async function classify(text: string, ctx: ExtensionContext, signal?: AbortSignal) {
+export async function classifyLane(text: string, ctx: ExtensionContext, signal?: AbortSignal) {
   const model = ctx.modelRegistry.findOfType("classifier", "hindsight", "hs-decide-1-flash");
   if (!model || model.baseUrl !== "https://decide.test/v1" || model.api !== "typesafe-system-one") return;
   const criteria = parseEnv(await readFile(criteriaPath, "utf8"));
@@ -42,7 +42,7 @@ async function choose(text: string, ctx: ExtensionContext, signal?: AbortSignal)
   const prefix = /^(fast|deep):/i.exec(text)?.[1].toLowerCase();
   if (prefix === "fast" || prefix === "deep") return { ...lanes[prefix], why: prefix + ": override" };
 
-  const result = text ? await classify(text, ctx, signal).catch(() => undefined) : undefined;
+  const result = text ? await classifyLane(text, ctx, signal).catch(() => undefined) : undefined;
   signal?.throwIfAborted(); // Pi can return an aborted result instead of throwing.
   const answer = result?.stopReason === "stop" ? result.answers?.lane : undefined;
   const lane = answer?.type === "choice" ? answer.choice : undefined;

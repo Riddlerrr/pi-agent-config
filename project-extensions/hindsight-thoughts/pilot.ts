@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import timers from "node:timers/promises";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
+import { decisionStatus, diagnostics } from "./diagnostics.ts";
 import type { ExtensionAPI, ExtensionContext, ToolResultEvent } from "@earendil-works/pi-coding-agent";
 
 const banks = {
@@ -32,7 +33,12 @@ export function projectFor(cwd: string) {
         config.retainSessions !== false || config.retainActions !== false ||
         config.autoSeed !== false || config.gitIngest !== "none" || config.codebaseSurvey !== false ||
         config.harnesses?.pi || config.banks || config.paths) return;
-    return { cwd, repo, bank: banks[repo], api: new URL(config.apiUrl).origin };
+    const mode = config.autoInject ?? env.HINDSIGHT_AUTO_INJECT;
+    const legacy = config.autoReflect ?? (env.HINDSIGHT_AUTO_REFLECT?.trim() ? /^(1|true|yes|on)$/i.test(env.HINDSIGHT_AUTO_REFLECT.trim()) : true);
+    const auto = ["recall", "pages", "none", "reflect"].includes(mode) ? mode : legacy ? "reflect" : "none";
+    const cadence = config.pageRefreshEveryTurns ?? Number(env.HINDSIGHT_PAGE_REFRESH_EVERY_TURNS);
+    const refresh = Number.isSafeInteger(cadence) ? cadence || 1 : 1;
+    return { cwd, repo, bank: banks[repo], api: new URL(config.apiUrl).origin, auto, refresh };
   } catch {
     return;
   }
@@ -146,6 +152,8 @@ function session({ api, bank, repo, cwd }: Project, id: string, thoughts: boolea
   let recording = false;
   let requestIds = new Set<string>();
   const active = new Set<string>();
+  const memory = diagnostics(bank);
+  const reflecting = new Set<string>();
   const files = new Map<string, { path: string; added: number; removed: number }>();
   const feedback = new Map<number, Rating | null>(); // null until the first rating attempt
   const ratings = { used: 0, known: 0, all_clear: 0, outdated: 0 };
@@ -279,6 +287,7 @@ function session({ api, bank, repo, cwd }: Project, id: string, thoughts: boolea
   }
 
   return {
+    memory, reflecting,
     started(call: string) {
       if (recording) active.add(call);
     },
@@ -452,6 +461,14 @@ export default function (pi: ExtensionAPI, project: Project, thoughts = false) {
     live = undefined;
     await old?.close(true);
   });
+  pi.on("tool_execution_start", event => {
+    if (event.toolName === "hindsight_reflect") live?.reflecting.add(event.toolCallId);
+  });
+  pi.on("tool_execution_end", event => {
+    if (!live?.reflecting.delete(event.toolCallId) || event.durationMs === undefined) return;
+    const text = event.result?.content?.[0];
+    live.memory.reflected(text?.type === "text" ? text.text : "", event.isError, event.durationMs);
+  });
   pi.on("tool_call", event => { live?.started(event.toolCallId); });
   pi.on("tool_result", event => { live?.activity(event); });
   pi.on("message_end", ({ message }) => {
@@ -476,10 +493,29 @@ export default function (pi: ExtensionAPI, project: Project, thoughts = false) {
         paused = args.trim() === "off";
         if (paused || !live) start(ctx, true);
       }
-      ctx.ui.notify(`Hindsight recording (${project.repo} → ${project.bank}): ${live ? live.status() : "off"}`, "info");
+      const header = `Hindsight · ${project.repo} → ${project.bank}`;
+      if (!live || args.trim()) {
+        ctx.ui.notify(`${header}\nRecording: ${live ? live.status() : "off"}`, "info");
+        return;
+      }
+      const current = live;
+      const decision = await decisionStatus(ctx);
+      if (current !== live || ctx.signal?.aborted) return;
+      const policy = project.repo === "homelab" ? "filtered conversation" : "topics only";
+      const reminders = project.refresh < 0 ? "off" : project.refresh === 1 ? "every turn" : `every ${project.refresh} turns`;
+      ctx.ui.notify([
+        header,
+        `Automatic retrieval: ${project.auto} · page reminders ${reminders}`,
+        current.memory.status(),
+        `Recording (${policy}): ${current.status()}`,
+        `hs-decide-1-flash: ${decision}`,
+      ].join("\n"), "info");
     },
   });
   return {
+    beforeInjection(sessionId: string) {
+      return live?.memory.beforeInjection(sessionId);
+    },
     reflectionPrompt(prompt: string) {
       const raw = live && original(prompt.trim(), false);
       if (!raw || sensitive.test(raw)) return;

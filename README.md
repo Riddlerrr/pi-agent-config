@@ -22,7 +22,8 @@ In `~/.hindsight/coding-agent.json`, use the self-hosted loopback API with `optI
 - All product projects use fixed technical topic labels instead of chat text or paths. Use explicit `retain` for sanitized decisions and rationale. Unclass projects share recall but have separate session IDs.
 - The Claude plugin and Teachers require a recognized technical topic and engineering wording (e.g. “Fix the plugin manifest” or “Debug pg-boss retries”). Unknown topics skip both recall and recording there. Elsewhere they get generic project recall without recording. Use `pi --no-session` for lesson authoring or lead research; keyword filters cannot infer every intent.
 - Pi recalls observations on the first eligible prompt and again after compaction (default budget: 2,000 tokens). Set `pageRefreshEveryTurns: 5` for page reminders every five turns. Verify recalled observations against current evidence. Use `hindsight_reflect` for deeper synthesis.
-- `/thoughts` shows recorder status. `/thoughts off` pauses automatic recording and recall until reload or session change; `/thoughts on` resumes in a new recording segment. `pi --no-session` skips both. Pending writes are memory-only and can be lost.
+- `/thoughts` shows the bank, recording policy, queue, retrieval settings, last observed retrieval and reflection outcomes for this recording segment. It checks `hs-decide-1-flash` with a fixed test sentence, not your chat. Ambiguous or missing adapter diagnostics are skipped.
+- `/thoughts off` pauses automatic recording and recall until reload or session change; `/thoughts on` resumes in a new recording segment. `pi --no-session` skips both. Pending writes are memory-only and can be lost.
 - Test: `node --test project-extensions/hindsight-thoughts/thoughts.test.mjs`.
 
 ### Optional proactive advice
