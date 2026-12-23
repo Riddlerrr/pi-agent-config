@@ -1,9 +1,8 @@
 import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 const provider = "openai-codex";
 const criteriaPath = join(dirname(fileURLToPath(import.meta.url)), "hindsight-criteria.md");
@@ -21,51 +20,38 @@ const rules: [RegExp, keyof typeof lanes, string][] = [
   [/\b(?:analy[sz](?:e|ing)|analysis of|assess|scope)\b[^.!?\n]*\b(?:features?|requirements?|implement(?:ation)?)\b/i, "deep", "pre-implementation analysis"],
 ];
 
-async function classify(text: string, token: string, signal?: AbortSignal) {
+async function classify(text: string, ctx: ExtensionContext, signal?: AbortSignal) {
+  const model = ctx.modelRegistry.findOfType("classifier", "hindsight", "hs-decide-1-flash");
+  if (!model || model.baseUrl !== "https://decide.test/v1" || model.api !== "typesafe-system-one") return;
   const criteria = parseEnv(await readFile(criteriaPath, "utf8"));
-  const body = { state: text.slice(0, 4000), questions: { lane: {
-    type: "choice", instructions: criteria.instructions, criteria: {
-      fast: criteria.fast,
-      normal: criteria.normal,
-      deep: criteria.deep,
-    },
-  } } };
-  const timeout = AbortSignal.timeout(2500);
-  const response = await fetch("https://decide.test/v1/systemone", {
-    method: "POST", redirect: "error",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + token },
-    body: JSON.stringify(body), signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  return ctx.modelRegistry.classify(model, {
+    state: { prompt: text.slice(0, 4000) },
+    questions: { lane: {
+      type: "choice", instructions: criteria.instructions,
+      criteria: { fast: criteria.fast, normal: criteria.normal, deep: criteria.deep },
+    } },
+  }, {
+    signal, timeoutMs: 2500, maxRetries: 0,
+    fetch: (url, init) => fetch(url, { ...init, redirect: "error" }),
   });
-  if (!response.ok) {
-    await response.body?.cancel();
-    return undefined;
-  }
-  return (await response.json()).answers?.lane?.choice;
 }
 
-async function choose(text: string, signal?: AbortSignal) {
+async function choose(text: string, ctx: ExtensionContext, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   text = text.trim();
   const prefix = /^(fast|deep):/i.exec(text)?.[1].toLowerCase();
   if (prefix === "fast" || prefix === "deep") return { ...lanes[prefix], why: prefix + ": override" };
 
-  signal?.throwIfAborted();
-  let token = process.env.HINDSIGHT_API_DECISION_MODEL_API_KEY?.trim();
-  if (text) {
-    try {
-      if (!token) {
-        const file = await readFile(join(homedir(), ".pi", "agent", "hindsight.env"), "utf8");
-        token = parseEnv(file).HINDSIGHT_API_DECISION_MODEL_API_KEY?.trim();
-      }
-      const lane = token && await classify(text, token, signal);
-      if (lane === "fast" || lane === "normal" || lane === "deep") {
-        return { ...lanes[lane], why: "hs-decide-1-flash: " + lane };
-      }
-    } catch {
-      signal?.throwIfAborted(); // An outage falls back, but a cancelled turn stays cancelled.
-    }
+  const result = text ? await classify(text, ctx, signal).catch(() => undefined) : undefined;
+  signal?.throwIfAborted(); // Pi can return an aborted result instead of throwing.
+  const answer = result?.stopReason === "stop" ? result.answers?.lane : undefined;
+  const lane = answer?.type === "choice" ? answer.choice : undefined;
+  if (lane === "fast" || lane === "normal" || lane === "deep") {
+    return { ...lanes[lane], why: "hs-decide-1-flash: " + lane };
   }
   const rule = rules.find(([pattern]) => pattern.test(text));
-  return { ...lanes[rule?.[1] ?? "normal"], why: "local fallback: " + (rule?.[2] ?? "default") + (token ? "" : " (no decision token)") };
+  const hint = result?.errorMessage?.startsWith("API key auth failed") ? " (no decision token)" : "";
+  return { ...lanes[rule?.[1] ?? "normal"], why: "local fallback: " + (rule?.[2] ?? "default") + hint };
 }
 
 export default function (pi: ExtensionAPI) {
@@ -73,7 +59,7 @@ export default function (pi: ExtensionAPI) {
     description: "Preview a routing decision (sends prompt text to decide.test unless overridden): /route-test <prompt>",
     async handler(args, ctx) {
       if (!args.trim()) return ctx.ui.notify("Try /route-test Diagnose this timeout", "info");
-      const { id, thinkingLevel, why } = await choose(args, ctx.signal);
+      const { id, thinkingLevel, why } = await choose(args, ctx, ctx.signal);
       ctx.ui.notify(`${why} → ${id} · ${thinkingLevel}`, "info");
     },
   });
@@ -87,7 +73,7 @@ export default function (pi: ExtensionAPI) {
       }
       const content = request.messages.findLast(m => m.role === "user")?.content ?? "";
       const text = typeof content === "string" ? content : content.flatMap(b => b.type === "text" ? [b.text] : []).join("\n");
-      const { id, thinkingLevel } = request.reason === "user" ? await choose(text, request.signal) : lanes.normal;
+      const { id, thinkingLevel } = request.reason === "user" ? await choose(text, ctx, request.signal) : lanes.normal;
       const model = ctx.modelRegistry.find(provider, id);
       if (!model) throw new Error(`Smart router: missing ${provider}/${id}; update lanes in smart-router/index.ts`);
       return { model, thinkingLevel };

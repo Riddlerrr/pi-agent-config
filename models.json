@@ -1,0 +1,17 @@
+{
+  "providers": {
+    "hindsight": {
+      "baseUrl": "https://decide.test/v1",
+      "apiKey": "!node \"$HOME/.pi/agent/extensions/smart-router/decision-key.mjs\"",
+      "models": [
+        {
+          "type": "classifier",
+          "id": "hs-decide-1-flash",
+          "api": "typesafe-system-one",
+          "contextWindow": 8192,
+          "input": ["text"]
+        }
+      ]
+    }
+  }
+}

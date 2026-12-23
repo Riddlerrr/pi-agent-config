@@ -35,6 +35,9 @@ Proactive Thoughts are off by default and available only in homelab. Start a fre
 
 ## Smart router
 
-Stow installs `extensions/smart-router/` as a Pi extension. The router reads `HINDSIGHT_API_DECISION_MODEL_API_KEY` from the environment first. If empty or unset, it reads the same key from `~/.pi/agent/hindsight.env` (dotenv format; no need to source it). Keep this file private (`chmod 600`) and outside the Stow repo. Start Pi with `NODE_USE_SYSTEM_CA=1` to trust the installed homelab CA. The router sends up to 4,000 characters of the latest prompt to `https://decide.test/v1/systemone` over Tailscale; if unavailable, it uses local rules.
+Stow installs `models.json` and `extensions/smart-router/`. Restart Pi 1.11+ after setup. The text-only classifier `hindsight/hs-decide-1-flash` is available to the router and Code Mode (`models.getModelOfType("classifier", "hindsight", "hs-decide-1-flash")`), not as a chat model.
 
-Select `openai-codex/smart` in `/model`. Use the deep lane for feature planning, bugfix planning, and feature analysis before implementation. Routine implementation and fixes stay in the normal lane. Compare `/route-test Plan a pagination feature` with `/route-test Add pagination`; `hs-decide-1-flash:` indicates a live decision.
+- Requires Node.js 22.18+, Tailscale access to `https://decide.test` and the trusted homelab CA. If needed, start Pi with `NODE_USE_SYSTEM_CA=1`.
+- Pi's credential command uses `HINDSIGHT_API_DECISION_MODEL_API_KEY` from the environment, then `~/.pi/agent/hindsight.env` (dotenv, `chmod 600`, outside the repo). Never put the key in `models.json`.
+- Select `openai-codex/smart` in `/model`. The router sends up to 4,000 characters of the latest prompt to `decide.test`, falling back to local rules if unavailable. Prefix with `fast:` or `deep:` to skip classification.
+- Compare `/route-test Plan a pagination feature` (deep) and `/route-test Add pagination` (normal). `hs-decide-1-flash:` indicates a live decision. Run `node --test extensions/smart-router/router.test.mjs` for offline checks.
